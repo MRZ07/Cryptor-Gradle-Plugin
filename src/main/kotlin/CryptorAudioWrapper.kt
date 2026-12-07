@@ -27,12 +27,56 @@ import java.util.concurrent.atomic.AtomicBoolean
 class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
 
     companion object {
+        /**
+         * Shared iOS cache owner and existing synchronization boundary. Cache-miss rechecks,
+         * writes, publication, and invalidation use this monitor to preserve same-process
+         * coordination without a second lock protocol; unrelated local materializations also
+         * serialize, which remains an accepted tradeoff.
+         */
         private val materializedCache = ConcurrentHashMap<String, FileHandle>()
         private val audioFileCache = ConcurrentHashMap<String, File>()
         private val cleanupDone = AtomicBoolean(false)
 
-        /** Sibling written before the published file so a reader never sees a partial copy. */
+        /** Random per-write sibling avoids reusing another writer's stage; crashes may leave orphans. */
         private const val PART_SUFFIX = ".part"
+
+        private fun normalizePath(path: String): String = path.replace('\\', '/')
+
+        private fun materializedCacheKey(kind: String, path: String): String =
+            "$kind:${normalizePath(path)}"
+
+        private fun cachedMaterialization(cacheKey: String, expectedLength: Long?): FileHandle? {
+            val cached = materializedCache[cacheKey] ?: return null
+            if (!cached.exists()) return null
+            val length = cached.length()
+            return cached.takeIf {
+                if (expectedLength == null) length > 0L else length == expectedLength
+            }
+        }
+
+        private fun cleanupOldLocalCaches(currentKeyHash: String) {
+            if (cleanupDone.compareAndSet(false, true)) {
+                val cacheRoot = Gdx.files.local("cryptor")
+                if (cacheRoot.exists()) {
+                    cacheRoot.list().forEach { sibling ->
+                        if (sibling.isDirectory && sibling.name() != currentKeyHash) {
+                            sibling.deleteDirectory()
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun localCacheFile(kind: String, path: String): FileHandle {
+            val normalizedPath = normalizePath(path)
+            val currentKeyHash = keyHash()
+            cleanupOldLocalCaches(currentKeyHash)
+            val localFile = Gdx.files.local(
+                "cryptor/$currentKeyHash/$kind/${buildCacheFileName(normalizedPath)}"
+            )
+            localFile.parent().mkdirs()
+            return localFile
+        }
 
         internal fun usesIOSLocalCache(): Boolean =
             Gdx.app?.type == Application.ApplicationType.iOS
@@ -78,30 +122,15 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
          * The key-scoped directory prevents a cache from an older app key being reused.
          */
         internal fun materialize(kind: String, path: String, bytes: ByteArray): FileHandle {
-            val normalizedPath = path.replace('\\', '/')
-            val cacheKey = "$kind:$normalizedPath"
-            val currentKeyHash = keyHash()
+            val normalizedPath = normalizePath(path)
+            val cacheKey = materializedCacheKey(kind, normalizedPath)
             synchronized(materializedCache) {
-                val cached = materializedCache[cacheKey]
-                if (cached != null && cached.exists() && cached.length() == bytes.size.toLong()) {
+                val cached = cachedMaterialization(cacheKey, bytes.size.toLong())
+                if (cached != null) {
                     return cached
                 }
 
-                if (cleanupDone.compareAndSet(false, true)) {
-                    val cacheRoot = Gdx.files.local("cryptor")
-                    if (cacheRoot.exists()) {
-                        cacheRoot.list().forEach { sibling ->
-                            if (sibling.isDirectory && sibling.name() != currentKeyHash) {
-                                sibling.deleteDirectory()
-                            }
-                        }
-                    }
-                }
-
-                val localFile = Gdx.files.local(
-                    "cryptor/$currentKeyHash/$kind/${buildCacheFileName(normalizedPath)}"
-                )
-                localFile.parent().mkdirs()
+                val localFile = localCacheFile(kind, normalizedPath)
                 localFile.writeBytes(bytes, false)
                 if (localFile.length() != bytes.size.toLong()) {
                     localFile.delete()
@@ -126,9 +155,9 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
     private fun toAbsoluteTempHandle(fileHandle: FileHandle): FileHandle {
         val path   = fileHandle.path()
         if (usesIOSLocalCache()) {
-            val cacheKey = "audio:${path.replace('\\', '/')}"
-            val cached = materializedCache[cacheKey]
-            if (cached != null && cached.exists() && cached.length() > 0L) {
+            val cacheKey = materializedCacheKey("audio", path)
+            val cached = cachedMaterialization(cacheKey, null)
+            if (cached != null) {
                 return Gdx.files.absolute(cached.file().absolutePath)
             }
 
@@ -151,30 +180,15 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
 
     /** Materialize audio directly from its source stream in the writable LibGDX local area. */
     private fun materializeAudio(kind: String, path: String, source: FileHandle): FileHandle {
-        val normalizedPath = path.replace('\\', '/')
-        val cacheKey = "$kind:$normalizedPath"
-        val currentKeyHash = keyHash()
+        val normalizedPath = normalizePath(path)
+        val cacheKey = materializedCacheKey(kind, normalizedPath)
         synchronized(materializedCache) {
-            val cached = materializedCache[cacheKey]
-            if (cached != null && cached.exists() && cached.length() > 0L) {
+            val cached = cachedMaterialization(cacheKey, null)
+            if (cached != null) {
                 return cached
             }
 
-            if (cleanupDone.compareAndSet(false, true)) {
-                val cacheRoot = Gdx.files.local("cryptor")
-                if (cacheRoot.exists()) {
-                    for (sibling in cacheRoot.list()) {
-                        if (sibling.isDirectory && sibling.name() != currentKeyHash) {
-                            sibling.deleteDirectory()
-                        }
-                    }
-                }
-            }
-
-            val localFile = Gdx.files.local(
-                "cryptor/$currentKeyHash/$kind/${buildCacheFileName(normalizedPath)}"
-            )
-            localFile.parent().mkdirs()
+            val localFile = localCacheFile(kind, normalizedPath)
             publish(source, localFile.file(), path)
             materializedCache[cacheKey] = localFile
             return localFile
@@ -227,7 +241,7 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
     /** Drops a materialized copy the backend rejected so the next call rebuilds it. */
     private fun invalidate(path: String): Boolean {
         if (usesIOSLocalCache()) {
-            val cacheKey = "audio:${path.replace('\\', '/')}"
+            val cacheKey = materializedCacheKey("audio", path)
             synchronized(materializedCache) {
                 val cached = materializedCache.remove(cacheKey)
                 val deleted = cached?.delete() ?: false
