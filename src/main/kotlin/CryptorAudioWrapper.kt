@@ -7,6 +7,7 @@ import com.badlogic.gdx.files.FileHandle
 import com.badlogic.gdx.utils.GdxRuntimeException
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -113,6 +114,7 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
                 return localFile
             }
         }
+
     }
 
     override fun newSound(fileHandle: FileHandle): Sound =
@@ -130,11 +132,7 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
                 return Gdx.files.absolute(cached.file().absolutePath)
             }
 
-            val bytes = fileHandle.readBytes()
-            if (bytes.isEmpty()) {
-                throw GdxRuntimeException("Decrypted audio file is empty: $path")
-            }
-            val localFile = materialize("audio", path, bytes)
+            val localFile = materializeAudio("audio", path, fileHandle)
             return Gdx.files.absolute(localFile.file().absolutePath)
         }
 
@@ -144,35 +142,66 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
                 return Gdx.files.absolute(cached.absolutePath)
             }
 
-            val bytes = fileHandle.readBytes()
-            if (bytes.isEmpty()) {
-                throw GdxRuntimeException("Decrypted audio file is empty: $path")
-            }
-
-            val file = publish(bytes, File(resolveAudioDir(), buildCacheFileName(path)), path)
+            val file = publish(fileHandle, File(resolveAudioDir(), buildCacheFileName(path)), path)
             audioFileCache[path] = file
-            CryptorDiagnostics.log("audio materialized: $path (${bytes.size} bytes) -> ${file.absolutePath}")
+            CryptorDiagnostics.log("audio materialized: $path (${file.length()} bytes) -> ${file.absolutePath}")
             return Gdx.files.absolute(file.absolutePath)
         }
     }
 
+    /** Materialize audio directly from its source stream in the writable LibGDX local area. */
+    private fun materializeAudio(kind: String, path: String, source: FileHandle): FileHandle {
+        val normalizedPath = path.replace('\\', '/')
+        val cacheKey = "$kind:$normalizedPath"
+        val currentKeyHash = keyHash()
+        synchronized(materializedCache) {
+            val cached = materializedCache[cacheKey]
+            if (cached != null && cached.exists() && cached.length() > 0L) {
+                return cached
+            }
+
+            if (cleanupDone.compareAndSet(false, true)) {
+                val cacheRoot = Gdx.files.local("cryptor")
+                if (cacheRoot.exists()) {
+                    for (sibling in cacheRoot.list()) {
+                        if (sibling.isDirectory && sibling.name() != currentKeyHash) {
+                            sibling.deleteDirectory()
+                        }
+                    }
+                }
+            }
+
+            val localFile = Gdx.files.local(
+                "cryptor/$currentKeyHash/$kind/${buildCacheFileName(normalizedPath)}"
+            )
+            localFile.parent().mkdirs()
+            publish(source, localFile.file(), path)
+            materializedCache[cacheKey] = localFile
+            return localFile
+        }
+    }
+
     /**
-     * Writes [bytes] to [target] through a sibling `.part` file and renames it into place.
+     * Streams [source] to [target] through a sibling `.part` file and renames it into place.
      *
      * A backend that opens the file while it is still being written reports "Error loading audio
      * file" with no further detail, so the published file is never observed half-written.
      */
-    private fun publish(bytes: ByteArray, target: File, path: String): File {
+    private fun publish(source: FileHandle, target: File, path: String): File {
         val partial = File.createTempFile(target.name + ".", PART_SUFFIX, target.parentFile)
         try {
-            FileOutputStream(partial).use { output ->
-                output.write(bytes)
+            val size = FileOutputStream(partial).use { output ->
+                val copied = copyAudioTo(source, output)
                 output.flush()
                 output.fd.sync()
+                copied
             }
-            if (partial.length() != bytes.size.toLong()) {
+            if (size == 0L) {
+                throw GdxRuntimeException("Decrypted audio file is empty: $path")
+            }
+            if (partial.length() != size) {
                 throw GdxRuntimeException(
-                    "Audio size mismatch for $path (expected ${bytes.size}, got ${partial.length()})"
+                    "Audio size mismatch for $path (expected $size, got ${partial.length()})"
                 )
             }
             if (!partial.renameTo(target)) {
@@ -187,6 +216,12 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
         } finally {
             if (partial.exists()) partial.delete()
         }
+    }
+
+    private fun copyAudioTo(source: FileHandle, output: OutputStream): Long {
+        val wrapped = source as? CryptorFilesWrapper.CryptorFileHandle
+        if (wrapped != null) return wrapped.writeAudioTo(output)
+        return source.read().use { input -> input.copyTo(output) }
     }
 
     /** Drops a materialized copy the backend rejected so the next call rebuilds it. */

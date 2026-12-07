@@ -4,6 +4,7 @@ import com.badlogic.gdx.files.FileHandle
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.OutputStream
 import java.io.Reader
 
 /**
@@ -42,6 +43,18 @@ class CryptorFilesWrapper(private val delegate: Files) : Files by delegate {
         : FileHandle(source.path(), source.type()) {
 
         private fun normPath(): String = source.path().replace('\\', '/')
+
+        /** Stream the cold audio materialization path without populating the whole-file caches. */
+        internal fun writeAudioTo(output: OutputStream): Long {
+            return try {
+                source.read().use { input ->
+                    AesFileEncryptor.decryptTo(input, output, masterKey(), normPath())
+                }
+            } catch (failure: AesFileEncryptor.AssetCorruptionException) {
+                CryptorDiagnostics.log("corrupt asset: ${normPath()} (${failure.message})")
+                throw failure
+            }
+        }
 
         private val encrypted: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
             val header = ByteArray(AesFileEncryptor.HEADER_SIZE)

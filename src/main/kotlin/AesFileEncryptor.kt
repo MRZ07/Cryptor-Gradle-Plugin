@@ -1,3 +1,5 @@
+import java.io.InputStream
+import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -27,6 +29,7 @@ object AesFileEncryptor {
     const val IV_SIZE = 16
     const val HEADER_SIZE = MAGIC_SIZE + LENGTH_SIZE + IV_SIZE  // 24
     private const val IV_OFFSET = MAGIC_SIZE + LENGTH_SIZE
+    private const val STREAM_BUFFER_SIZE = 64 * 1024
 
     /** An encrypted asset whose stored plaintext length does not match its ciphertext length. */
     class AssetCorruptionException(message: String) : RuntimeException(message)
@@ -91,6 +94,84 @@ object AesFileEncryptor {
         return aesCtr(ciphertext, fileKey, iv, Cipher.DECRYPT_MODE)
     }
 
+    /**
+     * Copies a plaintext asset or decrypts a current-format encrypted asset without buffering the
+     * complete source or result. The caller owns staging, publication and output durability.
+     */
+    fun decryptTo(
+        input: InputStream,
+        output: OutputStream,
+        masterKey: ByteArray,
+        relativePath: String
+    ): Long {
+        val header = ByteArray(HEADER_SIZE)
+        var headerLength = 0
+        while (headerLength < header.size) {
+            val count = readChunk(input, header, headerLength, header.size - headerLength)
+            if (count < 0) break
+            headerLength += count
+        }
+
+        if (headerLength < MAGIC_SIZE || !hasMagicPrefix(header.copyOf(headerLength), masterKey)) {
+            output.write(header, 0, headerLength)
+            var copied = headerLength.toLong()
+            val buffer = ByteArray(STREAM_BUFFER_SIZE)
+            while (true) {
+                val count = readChunk(input, buffer, 0, buffer.size)
+                if (count < 0) break
+                output.write(buffer, 0, count)
+                copied += count
+            }
+            return copied
+        }
+
+        if (headerLength < HEADER_SIZE) {
+            throw AssetCorruptionException(
+                "Encrypted asset '${relativePath.replace('\\', '/')}' is corrupt: " +
+                    "$headerLength bytes is shorter than the $HEADER_SIZE-byte header. " +
+                    "Reinstall the app; if it persists the shipped asset is truncated."
+            )
+        }
+
+        val storedLength = ByteBuffer.wrap(header, MAGIC_SIZE, LENGTH_SIZE).int
+        val iv = header.copyOfRange(IV_OFFSET, HEADER_SIZE)
+        val fileKey = deriveFileKey(masterKey, relativePath)
+        val cipher = Cipher.getInstance("AES/CTR/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(fileKey, "AES"), IvParameterSpec(iv))
+
+        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+        var ciphertextLength = 0L
+        var plaintextLength = 0L
+        while (true) {
+            val count = readChunk(input, buffer, 0, buffer.size)
+            if (count < 0) break
+            val remaining = storedLength.toLong() - ciphertextLength
+            val decryptCount = if (remaining > 0L) minOf(count.toLong(), remaining).toInt() else 0
+            if (decryptCount > 0) {
+                val decrypted = cipher.update(buffer, 0, decryptCount)
+                if (decrypted != null) {
+                    output.write(decrypted)
+                    plaintextLength += decrypted.size
+                }
+            }
+            ciphertextLength += count
+        }
+        val finalBytes = cipher.doFinal()
+        output.write(finalBytes)
+        plaintextLength += finalBytes.size
+
+        if (storedLength < 0 || ciphertextLength != storedLength.toLong() ||
+            plaintextLength != storedLength.toLong()
+        ) {
+            throw AssetCorruptionException(
+                "Encrypted asset '${relativePath.replace('\\', '/')}' is corrupt: header declares " +
+                    "$storedLength plaintext bytes but the file carries $ciphertextLength. " +
+                    "Reinstall the app; if it persists the shipped asset is truncated."
+            )
+        }
+        return plaintextLength
+    }
+
     fun hasMagic(raw: ByteArray, masterKey: ByteArray): Boolean {
         return raw.size >= HEADER_SIZE && hasMagicPrefix(raw, masterKey)
     }
@@ -142,5 +223,14 @@ object AesFileEncryptor {
         val cipher = Cipher.getInstance("AES/CTR/NoPadding")
         cipher.init(mode, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
         return cipher.doFinal(data)
+    }
+
+    private fun readChunk(input: InputStream, buffer: ByteArray, offset: Int, length: Int): Int {
+        val count = input.read(buffer, offset, length)
+        if (count != 0) return count
+        val singleByte = input.read()
+        if (singleByte < 0) return -1
+        buffer[offset] = singleByte.toByte()
+        return 1
     }
 }
