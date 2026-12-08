@@ -5,7 +5,7 @@ plugins {
 }
 
 group   = "com.github.MRZ07"
-version = "v1.9.30"
+version = "v1.9.31"
 
 repositories {
     mavenCentral()
