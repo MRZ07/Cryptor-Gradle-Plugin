@@ -4,7 +4,10 @@ import com.badlogic.gdx.Gdx
 import com.badlogic.gdx.audio.Music
 import com.badlogic.gdx.files.FileHandle
 import com.badlogic.gdx.utils.GdxRuntimeException
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -14,10 +17,81 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class CryptorAudioWrapperTest {
+
+    @Test
+    fun newMusicRetryWrapsReadIOExceptionAndKeepsDecoderFailureSuppressed() {
+        val root = File(
+            System.getProperty("java.io.tmpdir"),
+            "cryptor-audio-read-failure-${System.nanoTime()}"
+        )
+        val previousFiles = Gdx.files
+        val previousApp = Gdx.app
+        val previousTempDir = System.getProperty("java.io.tmpdir")
+        val path = "music/retry-failure-${System.nanoTime()}.mp3"
+        val readFailure = IOException("source stream failed during retry")
+        val decoderFailure = GdxRuntimeException("decoder rejected first copy")
+        var backendAttempts = 0
+        val source = object : FileHandle(path, Files.FileType.Internal) {
+            var reads = 0
+
+            override fun path(): String = path
+            override fun read(): InputStream {
+                reads++
+                if (reads == 2) throw readFailure
+                return ByteArrayInputStream(byteArrayOf(2, 4, 6, 8))
+            }
+        }
+        val files = Proxy.newProxyInstance(
+            Files::class.java.classLoader,
+            arrayOf(Files::class.java)
+        ) { _, method, args ->
+            when (method.name) {
+                "absolute" -> FileHandle(File(args!![0] as String))
+                else -> throw UnsupportedOperationException("Unexpected Files call: ${method.name}")
+            }
+        } as Files
+        val audio = Proxy.newProxyInstance(
+            Audio::class.java.classLoader,
+            arrayOf(Audio::class.java)
+        ) { _, method, _ ->
+            if (method.name == "newMusic") {
+                backendAttempts++
+                throw decoderFailure
+            }
+            null
+        } as Audio
+
+        try {
+            root.mkdirs()
+            System.setProperty("java.io.tmpdir", root.absolutePath)
+            Gdx.files = files
+            Gdx.app = null
+
+            val failure = assertFailsWith<GdxRuntimeException> {
+                CryptorAudioWrapper(audio).newMusic(source)
+            }
+
+            assertTrue(failure.message.orEmpty().contains(path), "the asset path must identify the failed materialization")
+            assertSame(readFailure, failure.cause, "the IOException must remain the cause")
+            assertTrue(
+                failure.suppressed.any { it === decoderFailure },
+                "the decoder's original rejection must be retained as suppressed context"
+            )
+            assertEquals(1, backendAttempts, "the retry must fail while rebuilding, before a second backend call")
+            assertEquals(2, source.reads, "the IOException must occur on the retry read")
+        } finally {
+            Gdx.files = previousFiles
+            Gdx.app = previousApp
+            restoreProperty("java.io.tmpdir", previousTempDir)
+            root.deleteRecursively()
+        }
+    }
 
     @Test
     fun cacheFileName_staysShort_forVeryLongAssetPath() {
@@ -362,6 +436,10 @@ class CryptorAudioWrapperTest {
             Gdx.app = previousApp
             root.deleteRecursively()
         }
+    }
+
+    private fun restoreProperty(name: String, previous: String?) {
+        if (previous == null) System.clearProperty(name) else System.setProperty(name, previous)
     }
 
     @Suppress("UNCHECKED_CAST")

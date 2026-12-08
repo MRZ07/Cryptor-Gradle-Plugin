@@ -7,6 +7,7 @@ import com.badlogic.gdx.files.FileHandle
 import com.badlogic.gdx.utils.GdxRuntimeException
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.Locale
@@ -202,9 +203,11 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
      * file" with no further detail, so the published file is never observed half-written.
      */
     private fun publish(source: FileHandle, target: File, path: String): File {
-        val partial = File.createTempFile(target.name + ".", PART_SUFFIX, target.parentFile)
+        var partial: File? = null
         try {
-            val size = FileOutputStream(partial).use { output ->
+            val staging = File.createTempFile(target.name + ".", PART_SUFFIX, target.parentFile)
+            partial = staging
+            val size = FileOutputStream(staging).use { output ->
                 val copied = copyAudioTo(source, output)
                 output.flush()
                 output.fd.sync()
@@ -213,22 +216,24 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
             if (size == 0L) {
                 throw GdxRuntimeException("Decrypted audio file is empty: $path")
             }
-            if (partial.length() != size) {
+            if (staging.length() != size) {
                 throw GdxRuntimeException(
-                    "Audio size mismatch for $path (expected $size, got ${partial.length()})"
+                    "Audio size mismatch for $path (expected $size, got ${staging.length()})"
                 )
             }
-            if (!partial.renameTo(target)) {
+            if (!staging.renameTo(target)) {
                 if (target.exists()) target.delete()
-                if (!partial.renameTo(target)) {
+                if (!staging.renameTo(target)) {
                     throw GdxRuntimeException(
                         "Could not publish decrypted audio for $path -> ${target.absolutePath}"
                     )
                 }
             }
             return target
+        } catch (failure: IOException) {
+            throw GdxRuntimeException("Could not materialize decrypted audio for $path", failure)
         } finally {
-            if (partial.exists()) partial.delete()
+            partial?.let { if (it.exists()) it.delete() }
         }
     }
 
