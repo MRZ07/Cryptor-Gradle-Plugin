@@ -912,12 +912,25 @@ abstract class EncryptClassesTask : DefaultTask() {
      * Android's onResume() reset of Gdx.audio / Gdx.files.
      */
     private fun emitWrapperInstall(mv: MethodVisitor, filesWrapperName: String, audioWrapperName: String) {
-        // Gdx.files = new CryptorFilesWrapper(Gdx.files)
+        // Android may reset each global independently on resume; other backends keep them.
+        // Guard each install separately so a retained wrapper is never nested while a reset
+        // backend still gets wrapped.
+        val filesAlreadyWrapped = Label()
+        mv.visitFieldInsn(GETSTATIC, "com/badlogic/gdx/Gdx", "files", "Lcom/badlogic/gdx/Files;")
+        mv.visitTypeInsn(INSTANCEOF, filesWrapperName)
+        mv.visitJumpInsn(IFNE, filesAlreadyWrapped)
         mv.visitTypeInsn(NEW, filesWrapperName)
         mv.visitInsn(DUP)
         mv.visitFieldInsn(GETSTATIC, "com/badlogic/gdx/Gdx", "files", "Lcom/badlogic/gdx/Files;")
         mv.visitMethodInsn(INVOKESPECIAL, filesWrapperName, "<init>", "(Lcom/badlogic/gdx/Files;)V", false)
         mv.visitFieldInsn(PUTSTATIC, "com/badlogic/gdx/Gdx", "files", "Lcom/badlogic/gdx/Files;")
+        mv.visitLabel(filesAlreadyWrapped)
+        mv.visitFrame(F_SAME, 0, null, 0, null)
+
+        val audioAlreadyWrapped = Label()
+        mv.visitFieldInsn(GETSTATIC, "com/badlogic/gdx/Gdx", "audio", "Lcom/badlogic/gdx/Audio;")
+        mv.visitTypeInsn(INSTANCEOF, audioWrapperName)
+        mv.visitJumpInsn(IFNE, audioAlreadyWrapped)
         // Gdx.audio = new CryptorAudioWrapper(Gdx.audio)
         // Intercepts newSound/newMusic to avoid ClassCastException on Android
         // (DefaultAndroidAudio casts FileHandle → AndroidFileHandle).
@@ -926,6 +939,8 @@ abstract class EncryptClassesTask : DefaultTask() {
         mv.visitFieldInsn(GETSTATIC, "com/badlogic/gdx/Gdx", "audio", "Lcom/badlogic/gdx/Audio;")
         mv.visitMethodInsn(INVOKESPECIAL, audioWrapperName, "<init>", "(Lcom/badlogic/gdx/Audio;)V", false)
         mv.visitFieldInsn(PUTSTATIC, "com/badlogic/gdx/Gdx", "audio", "Lcom/badlogic/gdx/Audio;")
+        mv.visitLabel(audioAlreadyWrapped)
+        mv.visitFrame(F_SAME, 0, null, 0, null)
     }
 
     // -----------------------------------------------------------------------
