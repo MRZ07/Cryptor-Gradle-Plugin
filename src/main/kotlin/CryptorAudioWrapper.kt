@@ -69,11 +69,21 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
             if (cleanupDone.compareAndSet(false, true)) {
                 val cacheRoot = Gdx.files.local("cryptor")
                 if (cacheRoot.exists()) {
-                    cacheRoot.list().forEach { sibling ->
-                        if (sibling.isDirectory && sibling.name() != currentKeyHash) {
-                            sibling.deleteDirectory()
-                        }
-                    }
+                    cleanupOldKeyCacheDirectories(cacheRoot.file(), currentKeyHash, Gdx.app?.type)
+                }
+            }
+        }
+
+        /** The desktop temp root is shared, so its sibling key directories may have live owners. */
+        internal fun cleanupOldKeyCacheDirectories(
+            parent: File,
+            currentKeyHash: String,
+            appType: Application.ApplicationType?
+        ) {
+            if (!isSingleProcessSandboxedPlatform(appType)) return
+            parent.listFiles()?.forEach { sibling ->
+                if (sibling.isDirectory && sibling.name != currentKeyHash) {
+                    sibling.deleteRecursively()
                 }
             }
         }
@@ -117,11 +127,7 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
             val parentDir = File(baseDir, "cryptor_audio")
             val currentDir = File(parentDir, keyHash())
             if (cleanupDone.compareAndSet(false, true) && parentDir.exists()) {
-                parentDir.listFiles()?.forEach { sibling ->
-                    if (sibling.isDirectory && sibling.name != currentDir.name) {
-                        sibling.deleteRecursively()
-                    }
-                }
+                cleanupOldKeyCacheDirectories(parentDir, currentDir.name, Gdx.app?.type)
             }
             currentDir.mkdirs()
             return currentDir

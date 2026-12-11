@@ -176,6 +176,49 @@ class CryptorStagingPolicyTest {
         }
     }
 
+    @Test
+    fun oldKeyCleanupIsLimitedToSingleProcessSandboxedPlatforms() {
+        val desktopParent = tempRoot("cryptor-desktop-keys")
+        val sandboxParent = tempRoot("cryptor-sandbox-keys")
+
+        try {
+            val desktopCurrent = File(desktopParent, "current")
+            val desktopOther = File(desktopParent, "other-app-key")
+            assertTrue(desktopCurrent.mkdirs())
+            assertTrue(desktopOther.mkdirs())
+            File(desktopOther, "live-cache").writeText("keep")
+
+            CryptorAudioWrapper.cleanupOldKeyCacheDirectories(
+                desktopParent,
+                "current",
+                Application.ApplicationType.Desktop
+            )
+
+            assertTrue(desktopOther.isDirectory, "desktop must not remove another live app's key cache")
+            assertTrue(File(desktopOther, "live-cache").isFile)
+
+            val sandboxCurrent = File(sandboxParent, "current")
+            val sandboxOther = File(sandboxParent, "old-key")
+            assertTrue(sandboxCurrent.mkdirs())
+            assertTrue(sandboxOther.mkdirs())
+
+            CryptorAudioWrapper.cleanupOldKeyCacheDirectories(
+                sandboxParent,
+                "current",
+                Application.ApplicationType.Android
+            )
+
+            assertTrue(sandboxCurrent.isDirectory)
+            assertFalse(sandboxOther.exists(), "sandboxed app may reclaim its own old key cache")
+            assertTrue(CryptorAudioWrapper.isSingleProcessSandboxedPlatform(Application.ApplicationType.iOS))
+            assertFalse(CryptorAudioWrapper.isSingleProcessSandboxedPlatform(Application.ApplicationType.Desktop))
+            assertFalse(CryptorAudioWrapper.isSingleProcessSandboxedPlatform(null))
+        } finally {
+            desktopParent.deleteRecursively()
+            sandboxParent.deleteRecursively()
+        }
+    }
+
     private fun source(path: String, bytes: ByteArray, onRead: () -> Unit = {}): FileHandle =
         object : FileHandle(path, Files.FileType.Internal) {
             override fun read(): InputStream {
