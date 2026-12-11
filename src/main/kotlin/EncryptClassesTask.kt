@@ -10,6 +10,8 @@ import org.objectweb.asm.commons.ClassRemapper
 import org.objectweb.asm.commons.Remapper
 import org.objectweb.asm.tree.*
 import java.io.File
+import java.net.JarURLConnection
+import java.util.jar.JarFile
 
 /**
  * Gradle task that:
@@ -547,19 +549,11 @@ abstract class EncryptClassesTask : DefaultTask() {
         outputDir: File, key: Long,
         decryptorClass: String, decryptorMethod: String
     ) {
-        val resourcePath = "StringDecryptor.class"
-        val templateBytes = EncryptClassesTask::class.java.classLoader
-            .getResourceAsStream(resourcePath)
-            ?.readBytes()
-            ?: error("StringDecryptor.class template not found in plugin JAR resources")
-
-        // Step 1: patch KEY into <clinit> (still uses "StringDecryptor" as owner)
-        val patched = patchDecryptorKey(templateBytes, key)
-        // Step 2: rename StringDecryptor → decryptorClass, decrypt → decryptorMethod
-        //         ClassRemapper updates all internal references (field descriptors, etc.)
-        val renamed = renameDecryptor(patched, decryptorClass, decryptorMethod)
-        // Write with the obfuscated class name so no "StringDecryptor" appears in output
-        File(outputDir, "$decryptorClass.class").writeBytes(renamed)
+        val classLoader = EncryptClassesTask::class.java.classLoader
+        copyClassFamily(classLoader, outputDir, "StringDecryptor", decryptorClass) { className, bytes ->
+            val patched = if (className == "StringDecryptor") patchDecryptorKey(bytes, key) else bytes
+            renameDecryptor(patched, decryptorClass, decryptorMethod)
+        }
     }
 
     /**
@@ -574,7 +568,11 @@ abstract class EncryptClassesTask : DefaultTask() {
         val writer = ClassWriter(0)
         val remapper = object : Remapper() {
             override fun map(internalName: String): String =
-                if (internalName == "StringDecryptor") newClassName else internalName
+                if (internalName == "StringDecryptor" || internalName.startsWith("StringDecryptor\$")) {
+                    newClassName + internalName.removePrefix("StringDecryptor")
+                } else {
+                    internalName
+                }
 
             override fun mapMethodName(owner: String, name: String, descriptor: String): String =
                 if (owner == "StringDecryptor" && name == "decrypt") newMethodName else name
@@ -621,61 +619,92 @@ abstract class EncryptClassesTask : DefaultTask() {
         val filesName    = CryptorPlugin.deriveFilesWrapperName(key)
         val audioName    = CryptorPlugin.deriveAudioWrapperName(key)
 
-        // ---- CryptorFilesWrapper: patch keys then rename ----
-        val mainBytes = classLoader.getResourceAsStream("CryptorFilesWrapper.class")
-            ?.readBytes() ?: error("CryptorFilesWrapper.class not found in plugin JAR")
-
-        val patched = patchCryptorFilesWrapperKeys(mainBytes, key)
-        val renamed = renameClass(patched, "CryptorFilesWrapper", filesName)
-        File(outputDir, "$filesName.class").writeBytes(
-            renameClass(renamed, "CryptorAudioWrapper", audioName))
-
-        listOf("CryptorFilesWrapper\$Companion", "CryptorFilesWrapper\$CryptorFileHandle")
-            .forEach { innerName ->
-                val inner = classLoader.getResourceAsStream("$innerName.class")?.readBytes()
-                if (inner != null) {
-                    val newName = innerName.replace("CryptorFilesWrapper", filesName)
-                    File(outputDir, "$newName.class").writeBytes(
-                        renameClass(
-                            renameClass(inner, "CryptorFilesWrapper", filesName),
-                            "CryptorAudioWrapper",
-                            audioName
-                        ))
-                }
+        copyClassFamily(classLoader, outputDir, "CryptorFilesWrapper", filesName) { className, bytes ->
+            val patched = if (className == "CryptorFilesWrapper") {
+                patchCryptorFilesWrapperKeys(bytes, key)
+            } else {
+                bytes
             }
-
-        // ---- CryptorAudioWrapper: rename self AND update CryptorFilesWrapper cross-reference ----
-        // CryptorAudioWrapper.keyHash() calls CryptorFilesWrapper.masterKey(). If we only rename
-        // CryptorAudioWrapper → audioName but leave the internal CryptorFilesWrapper reference
-        // intact, R8 reports "Missing class CryptorFilesWrapper" and the app crashes with
-        // NoClassDefFoundError on the first newSound()/newMusic() call.
-        val audioBytes = classLoader.getResourceAsStream("CryptorAudioWrapper.class")?.readBytes()
-        if (audioBytes != null) {
-            val renamed = renameClass(audioBytes, "CryptorAudioWrapper", audioName)
-            val crossFixed = renameClass(renamed, "CryptorFilesWrapper", filesName)
-            File(outputDir, "$audioName.class").writeBytes(crossFixed)
+            renameClass(
+                renameClass(patched, "CryptorFilesWrapper", filesName),
+                "CryptorAudioWrapper",
+                audioName
+            )
         }
-        val audioCompanion = classLoader.getResourceAsStream("CryptorAudioWrapper\$Companion.class")?.readBytes()
-        if (audioCompanion != null) {
-            val renamed = renameClass(audioCompanion, "CryptorAudioWrapper", audioName)
-            val crossFixed = renameClass(renamed, "CryptorFilesWrapper", filesName)
-            File(outputDir, "${audioName}\$Companion.class").writeBytes(crossFixed)
+        copyClassFamily(classLoader, outputDir, "CryptorAudioWrapper", audioName) { _, bytes ->
+            renameClass(
+                renameClass(bytes, "CryptorAudioWrapper", audioName),
+                "CryptorFilesWrapper",
+                filesName
+            )
         }
 
-        // ---- AesFileEncryptor: copy as-is (used by CryptorFileHandle at runtime) ----
-        // Not renamed because ProGuard updates all references consistently. Nested and
-        // generated classes must be copied too: a missing one only shows up as an
-        // unresolved reference in the consumer's release build.
-        listOf(
-            "AesFileEncryptor.class",
-            "AesFileEncryptor\$AssetCorruptionException.class",
-            "CryptorDiagnostics.class",
-        ).forEach { resource ->
-            classLoader.getResourceAsStream(resource)?.readBytes()?.let { bytes ->
-                File(outputDir, resource).writeBytes(bytes)
-            } ?: error("$resource not found in plugin JAR; the consumer build would fail on a missing reference")
+        // These runtime types retain their names; copy each complete nested class family.
+        copyClassFamily(classLoader, outputDir, "AesFileEncryptor", "AesFileEncryptor") { _, bytes -> bytes }
+        copyClassFamily(classLoader, outputDir, "CryptorDiagnostics", "CryptorDiagnostics") { _, bytes -> bytes }
+    }
+
+    /** Copies an outer class and every recursively nested/synthetic `Outer$*.class` sibling. */
+    private fun copyClassFamily(
+        classLoader: ClassLoader,
+        outputDir: File,
+        sourceOuter: String,
+        destinationOuter: String,
+        transform: (String, ByteArray) -> ByteArray
+    ) {
+        val classes = readClassFamily(classLoader, sourceOuter)
+        classes.forEach { (resourceName, bytes) ->
+            val sourceName = resourceName.removeSuffix(".class")
+            val destinationName = destinationOuter + sourceName.removePrefix(sourceOuter)
+            val destination = File(outputDir, "$destinationName.class")
+            destination.parentFile?.mkdirs()
+            destination.writeBytes(transform(sourceName, bytes))
         }
     }
+
+    private fun readClassFamily(classLoader: ClassLoader, outerName: String): List<Pair<String, ByteArray>> {
+        val outerResource = "$outerName.class"
+        val resourceUrl = classLoader.getResource(outerResource)
+            ?: error("$outerResource not found in plugin classpath")
+        val entries = when (val connection = resourceUrl.openConnection()) {
+            is JarURLConnection -> {
+                val jarFile = File(connection.jarFileURL.toURI())
+                JarFile(jarFile).use { jar ->
+                    jar.entries().asSequence()
+                        .filter { !it.isDirectory && isClassFamilyEntry(it.name, outerResource, outerName) }
+                        .map { entry ->
+                            entry.name to jar.getInputStream(entry).use { it.readBytes() }
+                        }
+                        .toList()
+                }
+            }
+            else -> {
+                require(resourceUrl.protocol == "file") {
+                    "Unsupported class resource URL for $outerResource: $resourceUrl"
+                }
+                val outerFile = File(resourceUrl.toURI())
+                val outerBase = outerFile.name.removeSuffix(".class")
+                outerFile.parentFile.listFiles().orEmpty()
+                    .filter { file ->
+                        file.isFile && file.name.endsWith(".class") &&
+                            (file.name == "$outerBase.class" || file.name.startsWith("$outerBase\$"))
+                    }
+                    .map { file ->
+                        val suffix = file.name.removePrefix(outerBase).removeSuffix(".class")
+                        "$outerName$suffix.class" to file.readBytes()
+                    }
+            }
+        }.sortedBy { if (it.first == outerResource) 0 else 1 }
+
+        check(entries.any { it.first == outerResource }) {
+            "$outerResource class family was empty; consumer runtime injection would be incomplete"
+        }
+        return entries
+    }
+
+    private fun isClassFamilyEntry(entryName: String, outerResource: String, outerName: String): Boolean =
+        entryName == outerResource ||
+            (entryName.startsWith("$outerName\$") && entryName.endsWith(".class"))
 
     /**
      * Renames all occurrences of [oldName] to [newName] inside [bytes].
