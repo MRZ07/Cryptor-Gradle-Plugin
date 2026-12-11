@@ -126,11 +126,12 @@ class CryptorFilesWrapper(private val delegate: Files) : Files by delegate {
         override fun list(suffix: String): Array<FileHandle> =
             source.list(suffix).map { CryptorFileHandle(it) }.toTypedArray()
         override fun file(): java.io.File {
-            if (!CryptorAudioWrapper.usesIOSLocalCache()) return source.file()
+            val appType = Gdx.app?.type
+            if (appType != com.badlogic.gdx.Application.ApplicationType.iOS) return source.file()
             if (!source.exists() || !encrypted) {
                 return source.file()
             }
-            return CryptorAudioWrapper.materialize("assets", normPath(), decrypted).file()
+            return CryptorAudioWrapper.materialize("assets", normPath(), decrypted, appType).file()
         }
     }
 }

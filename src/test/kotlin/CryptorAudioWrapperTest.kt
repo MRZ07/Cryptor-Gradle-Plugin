@@ -1,3 +1,4 @@
+import com.badlogic.gdx.Application
 import com.badlogic.gdx.Audio
 import com.badlogic.gdx.Files
 import com.badlogic.gdx.Gdx
@@ -285,7 +286,7 @@ class CryptorAudioWrapperTest {
     }
 
     @Test
-    fun desktopInvalidationWaitsForMaterializationLockBeforeDeletingCachedFile() {
+    fun desktopInvalidationWaitsForMaterializationLockWithoutDeletingSharedFile() {
         val root = File(
             System.getProperty("java.io.tmpdir"),
             "cryptor-audio-invalidation-${System.nanoTime()}"
@@ -337,7 +338,12 @@ class CryptorAudioWrapperTest {
             }
             val cacheLock = cacheField.get(null)
             val invalidate = CryptorAudioWrapper::class.java
-                .getDeclaredMethod("invalidate", String::class.java)
+                .getDeclaredMethod(
+                    "invalidate",
+                    String::class.java,
+                    Application.ApplicationType::class.java,
+                    java.lang.Boolean.TYPE
+                )
                 .apply { isAccessible = true }
             val workerThread = AtomicReference<Thread>()
             val started = CountDownLatch(1)
@@ -345,7 +351,7 @@ class CryptorAudioWrapperTest {
                 val result = executor.submit<Boolean> {
                     workerThread.set(Thread.currentThread())
                     started.countDown()
-                    invalidate.invoke(wrapper, track.path) as Boolean
+                    invalidate.invoke(wrapper, track.path, null, false) as Boolean
                 }
                 assertTrue(started.await(5, TimeUnit.SECONDS), "invalidation worker should start")
                 val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
@@ -361,7 +367,7 @@ class CryptorAudioWrapperTest {
             }
 
             assertTrue(invalidation.get(5, TimeUnit.SECONDS))
-            assertFalse(published.exists(), "invalidation should delete the cached copy")
+            assertTrue(published.isFile, "non-exclusive desktop invalidation must preserve the shared final")
 
             wrapper.newMusic(FileHandle(track))
             assertTrue(published.isFile, "the next call should safely rematerialize the copy")
