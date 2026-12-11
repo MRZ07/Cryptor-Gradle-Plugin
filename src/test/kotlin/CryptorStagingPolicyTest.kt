@@ -10,6 +10,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.lang.reflect.Proxy
+import java.security.MessageDigest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -20,14 +21,15 @@ import kotlin.test.assertTrue
 class CryptorStagingPolicyTest {
 
     @Test
-    fun sandboxedPlatformsOverwriteFixedPartAndRemoveItAfterPublish() {
+    fun sandboxedPlatformsOverwriteFixedStageAndPublishContentAddressedFinal() {
         listOf(Application.ApplicationType.Android, Application.ApplicationType.iOS).forEach { appType ->
             val parent = tempRoot("cryptor-fixed-stage-${appType.name}")
-            val target = File(parent, "track.mp3")
-            val fixedPart = File(parent, "${target.name}.part")
+            val path = "track.mp3"
+            val baseTarget = File(parent, CryptorAudioWrapper.buildCacheFileName(path))
+            val fixedPart = File(parent, "${baseTarget.name}.part")
             val bytes = byteArrayOf(9, 8, 7, 6)
             var observedTruncation = false
-            val source = source("track.mp3", bytes) {
+            val source = source(path, bytes) {
                 observedTruncation = fixedPart.isFile && fixedPart.length() == 0L
             }
 
@@ -37,15 +39,15 @@ class CryptorStagingPolicyTest {
 
                 val published = createWrapper().publishForTesting(
                     source,
-                    target,
-                    "track.mp3",
+                    baseTarget,
+                    path,
                     exclusiveOwner = true
                 )
 
-                assertTrue(observedTruncation, "$appType must truncate the deterministic orphan before writing")
-                assertEquals(target.absolutePath, published.absolutePath)
-                assertContentEquals(bytes, target.readBytes())
-                assertFalse(fixedPart.exists(), "$appType publish must leave no fixed .part file")
+                assertTrue(observedTruncation, "$appType must truncate its deterministic stage before writing")
+                assertEquals(expectedFinal(parent, path, bytes).absolutePath, published.absolutePath)
+                assertContentEquals(bytes, published.readBytes())
+                assertFalse(fixedPart.exists(), "$appType publish must leave no fixed stage")
                 assertTrue(findParts(parent).isEmpty())
             } finally {
                 parent.deleteRecursively()
@@ -54,16 +56,17 @@ class CryptorStagingPolicyTest {
     }
 
     @Test
-    fun desktopLeavesFixedPartUntouchedAndPublishesThroughRandomSibling() {
+    fun desktopUsesRandomStageAndDoesNotTouchFixedStage() {
         val parent = tempRoot("cryptor-desktop-stage")
-        val target = File(parent, "track.mp3")
-        val fixedPart = File(parent, "${target.name}.part")
+        val path = "track.mp3"
+        val baseTarget = File(parent, CryptorAudioWrapper.buildCacheFileName(path))
+        val fixedPart = File(parent, "${baseTarget.name}.part")
         val orphanBytes = byteArrayOf(1, 3, 3, 7)
         val bytes = byteArrayOf(2, 4, 6, 8)
         var observedRandomStage = false
-        val source = source("track.mp3", bytes) {
+        val source = source(path, bytes) {
             observedRandomStage = parent.listFiles().orEmpty().any {
-                it != fixedPart && it.name.startsWith(target.name + ".") && it.name.endsWith(".part")
+                it != fixedPart && it.name.startsWith(baseTarget.name + ".") && it.name.endsWith(".part")
             }
         }
 
@@ -71,16 +74,17 @@ class CryptorStagingPolicyTest {
             assertTrue(parent.mkdirs())
             fixedPart.writeBytes(orphanBytes)
 
-            createWrapper().publishForTesting(
+            val published = createWrapper().publishForTesting(
                 source,
-                target,
-                "track.mp3",
+                baseTarget,
+                path,
                 exclusiveOwner = false
             )
 
             assertTrue(observedRandomStage, "desktop must use a unique temp sibling")
-            assertContentEquals(orphanBytes, fixedPart.readBytes(), "unknown desktop staging must not be modified")
-            assertContentEquals(bytes, target.readBytes())
+            assertContentEquals(orphanBytes, fixedPart.readBytes(), "unknown desktop stage must not be modified")
+            assertEquals(expectedFinal(parent, path, bytes).absolutePath, published.absolutePath)
+            assertContentEquals(bytes, published.readBytes())
             assertEquals(listOf(fixedPart), findParts(parent))
         } finally {
             parent.deleteRecursively()
@@ -88,11 +92,12 @@ class CryptorStagingPolicyTest {
     }
 
     @Test
-    fun failedSourceReadRemovesItsStage() {
-        listOf(Application.ApplicationType.Android, Application.ApplicationType.Desktop).forEach { appType ->
-            val parent = tempRoot("cryptor-stage-read-failure-${appType.name}")
-            val target = File(parent, "failed.mp3")
-            val source = object : FileHandle("failed.mp3", Files.FileType.Internal) {
+    fun failedSourceReadRemovesOnlyItsStage() {
+        listOf(true, false).forEach { exclusiveOwner ->
+            val parent = tempRoot("cryptor-stage-read-failure-$exclusiveOwner")
+            val path = "failed.mp3"
+            val baseTarget = File(parent, CryptorAudioWrapper.buildCacheFileName(path))
+            val source = object : FileHandle(path, Files.FileType.Internal) {
                 override fun read(): InputStream = object : InputStream() {
                     override fun read(): Int = throw IOException("source read failed")
                 }
@@ -101,17 +106,12 @@ class CryptorStagingPolicyTest {
             try {
                 assertTrue(parent.mkdirs())
                 val failure = assertFailsWith<GdxRuntimeException> {
-                    createWrapper().publishForTesting(
-                        source,
-                        target,
-                        "failed.mp3",
-                        exclusiveOwner = appType == Application.ApplicationType.Android
-                    )
+                    createWrapper().publishForTesting(source, baseTarget, path, exclusiveOwner)
                 }
 
                 assertTrue(failure.cause is IOException)
-                assertFalse(target.exists())
-                assertTrue(findParts(parent).isEmpty(), "$appType failure must remove its own stage")
+                assertFalse(expectedFinal(parent, path, byteArrayOf(0)).exists())
+                assertTrue(findParts(parent).isEmpty(), "failed publication must remove only its own stage")
             } finally {
                 parent.deleteRecursively()
             }
@@ -119,73 +119,232 @@ class CryptorStagingPolicyTest {
     }
 
     @Test
-    fun desktopInvalidateKeepsSharedFinalAndRepublishesThroughPublish() {
-        val root = tempRoot("cryptor-desktop-invalidate")
+    fun sameContentAddressedFinalIsReusedWithoutDeletion() {
+        val parent = tempRoot("cryptor-content-reuse")
+        val path = "music/reuse.mp3"
+        val bytes = byteArrayOf(7, 7, 7, 7)
+        val baseTarget = File(parent, CryptorAudioWrapper.buildCacheFileName(path))
+        val finalTarget = expectedFinal(parent, path, bytes)
+        var renameCalls = 0
+
+        try {
+            assertTrue(parent.mkdirs())
+            finalTarget.writeBytes(bytes)
+
+            val published = createWrapper().publishForTesting(
+                source(path, bytes),
+                baseTarget,
+                path,
+                exclusiveOwner = false,
+                renameStage = { _, _ -> renameCalls++; false }
+            )
+
+            assertEquals(finalTarget.absolutePath, published.absolutePath)
+            assertEquals(0, renameCalls, "an existing same-name, same-length final must be reused")
+            assertContentEquals(bytes, finalTarget.readBytes())
+            assertTrue(findParts(parent).isEmpty())
+        } finally {
+            parent.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun wrongLengthSameNameFinalIsPreservedAndPublicationFailsSafely() {
+        val parent = tempRoot("cryptor-content-size-conflict")
+        val path = "music/size-conflict.mp3"
+        val bytes = byteArrayOf(21, 22, 23, 24)
+        val baseTarget = File(parent, CryptorAudioWrapper.buildCacheFileName(path))
+        val finalTarget = expectedFinal(parent, path, bytes)
+        val existingBytes = byteArrayOf(99)
+        var renameCalls = 0
+
+        try {
+            assertTrue(parent.mkdirs())
+            finalTarget.writeBytes(existingBytes)
+
+            val failure = assertFailsWith<GdxRuntimeException> {
+                createWrapper().publishForTesting(
+                    source(path, bytes),
+                    baseTarget,
+                    path,
+                    exclusiveOwner = false,
+                    renameStage = { _, _ -> renameCalls++; false }
+                )
+            }
+
+            assertTrue(failure.cause is IOException)
+            assertEquals(0, renameCalls, "an occupied content name must never be replaced")
+            assertContentEquals(existingBytes, finalTarget.readBytes())
+            assertTrue(findParts(parent).isEmpty())
+        } finally {
+            parent.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failedRenameReusesConcurrentIdenticalPublish() {
+        val parent = tempRoot("cryptor-content-concurrent")
+        val path = "music/concurrent.mp3"
+        val bytes = byteArrayOf(4, 3, 2, 1)
+        val baseTarget = File(parent, CryptorAudioWrapper.buildCacheFileName(path))
+        val finalTarget = expectedFinal(parent, path, bytes)
+
+        try {
+            assertTrue(parent.mkdirs())
+            val published = createWrapper().publishForTesting(
+                source(path, bytes),
+                baseTarget,
+                path,
+                exclusiveOwner = false,
+                renameStage = { staging, destination ->
+                    assertEquals(finalTarget.absolutePath, destination.absolutePath)
+                    destination.writeBytes(staging.readBytes()) // Simulate another writer winning the race.
+                    false
+                }
+            )
+
+            assertEquals(finalTarget.absolutePath, published.absolutePath)
+            assertContentEquals(bytes, finalTarget.readBytes())
+            assertTrue(findParts(parent).isEmpty())
+        } finally {
+            parent.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failedRenameWithoutConcurrentFinalThrowsAndDeletesOnlyOwnStage() {
+        val parent = tempRoot("cryptor-content-rename-failure")
+        val path = "music/failure.mp3"
+        val bytes = byteArrayOf(8, 9, 10, 11)
+        val baseTarget = File(parent, CryptorAudioWrapper.buildCacheFileName(path))
+        val unrelatedFinal = File(parent, "unrelated-content.mp3")
+
+        try {
+            assertTrue(parent.mkdirs())
+            unrelatedFinal.writeText("keep")
+            val failure = assertFailsWith<GdxRuntimeException> {
+                createWrapper().publishForTesting(
+                    source(path, bytes),
+                    baseTarget,
+                    path,
+                    exclusiveOwner = false,
+                    renameStage = { _, _ -> false }
+                )
+            }
+
+            assertTrue(failure.cause is IOException)
+            assertTrue(failure.cause?.message.orEmpty().contains("stage="))
+            assertTrue(failure.cause?.message.orEmpty().contains("target="))
+            assertTrue(unrelatedFinal.isFile, "failure must not delete any pre-existing final")
+            assertTrue(findParts(parent).isEmpty(), "failure must clean up only its own stage")
+            assertFalse(expectedFinal(parent, path, bytes).exists())
+        } finally {
+            parent.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun desktopNeverDeletesExistingContentVersions() {
+        val parent = tempRoot("cryptor-desktop-versions")
+        val path = "music/desktop.mp3"
+        val bytes = byteArrayOf(6, 5, 4, 3)
+        val baseTarget = File(parent, CryptorAudioWrapper.buildCacheFileName(path))
+        val current = expectedFinal(parent, path, bytes)
+        val legacyFinal = baseTarget
+        val staleVersion = contentVersion(parent, path, "0123456789abcdef")
+
+        try {
+            assertTrue(parent.mkdirs())
+            current.writeBytes(bytes)
+            legacyFinal.writeText("legacy final")
+            staleVersion.writeText("older version")
+
+            val published = createWrapper().publishForTesting(
+                source(path, bytes),
+                baseTarget,
+                path,
+                exclusiveOwner = false
+            )
+
+            assertEquals(current.absolutePath, published.absolutePath)
+            assertContentEquals(bytes, current.readBytes())
+            assertEquals("legacy final", legacyFinal.readText(), "desktop must leave legacy finals to OS cleanup")
+            assertEquals("older version", staleVersion.readText(), "desktop must leave all prior finals to OS cleanup")
+        } finally {
+            parent.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun exclusivePublishDeletesOnlyOlderVersionsForTheSamePathDigest() {
+        val parent = tempRoot("cryptor-exclusive-versions")
+        val path = "music/mobile.mp3"
+        val otherPath = "music/other.mp3"
+        val bytes = byteArrayOf(1, 4, 9, 16)
+        val baseTarget = File(parent, CryptorAudioWrapper.buildCacheFileName(path))
+        val legacyFinal = baseTarget
+        val oldSamePath = contentVersion(parent, path, "0123456789abcdef")
+        val otherPathVersion = contentVersion(parent, otherPath, "0123456789abcdef")
+
+        try {
+            assertTrue(parent.mkdirs())
+            legacyFinal.writeText("legacy")
+            oldSamePath.writeText("old")
+            otherPathVersion.writeText("other path")
+
+            val published = createWrapper().publishForTesting(
+                source(path, bytes),
+                baseTarget,
+                path,
+                exclusiveOwner = true
+            )
+
+            assertEquals(expectedFinal(parent, path, bytes).absolutePath, published.absolutePath)
+            assertFalse(legacyFinal.exists(), "exclusive owner must remove the legacy same-path final")
+            assertFalse(oldSamePath.exists(), "exclusive owner must remove older same-path content versions")
+            assertTrue(otherPathVersion.isFile, "cleanup must not affect another path digest")
+            assertContentEquals(bytes, published.readBytes())
+        } finally {
+            parent.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun coldStartDiskReuseDecryptsBeforeResolvingContentAddressedFinal() {
+        val root = tempRoot("cryptor-cold-start-cache")
         val previousFiles = Gdx.files
         val previousApp = Gdx.app
         val previousTempDir = System.getProperty("java.io.tmpdir")
-        val path = "music/invalidate-${System.nanoTime()}.mp3"
-        val bytes = byteArrayOf(2, 4, 6, 8)
+        val path = "music/cold-start.mp3"
+        val bytes = byteArrayOf(11, 12, 13, 14)
         var reads = 0
-        var attempts = 0
-        var publishedPath: String? = null
-        var targetExistedBeforeRepublish = false
-        var deleteCalls = 0
         val source = object : FileHandle(path, Files.FileType.Internal) {
             override fun path(): String = path
             override fun read(): InputStream {
                 reads++
-                if (reads == 2) {
-                    targetExistedBeforeRepublish = File(requireNotNull(publishedPath)).isFile
-                }
                 return ByteArrayInputStream(bytes)
             }
         }
+        val publishedPaths = mutableListOf<String>()
         val music = proxyOf(Music::class.java)
-        val audio = Proxy.newProxyInstance(
-            Audio::class.java.classLoader,
-            arrayOf(Audio::class.java)
-        ) { _, method, args ->
+        val audio = Proxy.newProxyInstance(Audio::class.java.classLoader, arrayOf(Audio::class.java)) { _, method, args ->
             if (method.name == "newMusic") {
-                attempts++
-                val handle = args!![0] as FileHandle
-                if (attempts == 1) {
-                    publishedPath = handle.path()
-                    assertContentEquals(bytes, handle.readBytes())
-                    throw GdxRuntimeException("decoder rejected first copy")
-                }
-                assertContentEquals(bytes, handle.readBytes())
+                publishedPaths += (args!![0] as FileHandle).path()
                 music
-            } else {
-                null
-            }
+            } else null
         } as Audio
 
         try {
             assertTrue(root.mkdirs())
             System.setProperty("java.io.tmpdir", root.absolutePath)
             Gdx.files = filesProxy(root)
-            Gdx.app = application(Application.ApplicationType.Desktop)
-            val wrapper = CryptorAudioWrapper(audio).apply {
-                exclusiveCacheOwnerOverrideForTesting = false
-                renameStageForTesting = { staging, destination ->
-                    if (destination.exists()) false else staging.renameTo(destination)
-                }
-                deleteTargetForTesting = { file ->
-                    deleteCalls++
-                    file.delete()
-                }
-            }
+            Gdx.app = null
+            CryptorAudioWrapper(audio).newMusic(source)
+            CryptorAudioWrapper(audio).newMusic(source)
 
-            wrapper.newMusic(source)
-
-            val published = File(requireNotNull(publishedPath))
-            assertEquals(2, attempts)
-            assertEquals(2, reads, "desktop invalidation should remove only the map entry and republish")
-            assertTrue(targetExistedBeforeRepublish, "desktop invalidation must not unlink the shared final")
-            assertEquals(0, deleteCalls, "equal-byte collision resolution must not delete the shared target")
-            assertContentEquals(bytes, published.readBytes())
-            assertTrue(findParts(root).isEmpty())
+            assertEquals(2, reads, "disk cache lookup must follow a fresh decrypt/content digest")
+            assertEquals(publishedPaths[0], publishedPaths[1], "identical decrypted content must reuse its final")
+            assertContentEquals(bytes, File(publishedPaths.last()).readBytes())
         } finally {
             Gdx.files = previousFiles
             Gdx.app = previousApp
@@ -209,14 +368,9 @@ class CryptorStagingPolicyTest {
         var publishedPath: String? = null
         val source = object : FileHandle(path, Files.FileType.Internal) {
             override fun path(): String = path
-            override fun read(): InputStream = ByteArrayInputStream(
-                if (++reads == 1) firstBytes else retryBytes
-            )
+            override fun read(): InputStream = ByteArrayInputStream(if (++reads == 1) firstBytes else retryBytes)
         }
-        val audio = Proxy.newProxyInstance(
-            Audio::class.java.classLoader,
-            arrayOf(Audio::class.java)
-        ) { _, method, args ->
+        val audio = Proxy.newProxyInstance(Audio::class.java.classLoader, arrayOf(Audio::class.java)) { _, method, args ->
             if (method.name == "newMusic") {
                 attempts++
                 publishedPath = (args!![0] as FileHandle).path()
@@ -237,16 +391,14 @@ class CryptorStagingPolicyTest {
                     renames++
                     if (renames == 1) staging.renameTo(destination) else false
                 }
-                deleteTargetForTesting = { false }
             }
 
-            val failure = assertFailsWith<GdxRuntimeException> {
-                wrapper.newMusic(source)
-            }
+            val failure = assertFailsWith<GdxRuntimeException> { wrapper.newMusic(source) }
 
             assertTrue(failure.cause is IOException, "rename failure must remain available as the I/O cause")
             assertTrue(failure.suppressed.any { it === decoderFailure }, "retry failure must retain the decoder rejection")
             assertEquals(1, attempts, "second backend attempt should not run after stage publication fails")
+            assertTrue(File(requireNotNull(publishedPath)).isFile)
             assertContentEquals(firstBytes, File(requireNotNull(publishedPath)).readBytes())
             assertTrue(findParts(root).isEmpty())
         } finally {
@@ -258,134 +410,24 @@ class CryptorStagingPolicyTest {
     }
 
     @Test
-    fun renameFailureReusesExistingTargetOnlyWhenBytesAreEqual() {
-        val parent = tempRoot("cryptor-stage-rename-existing")
-        val target = File(parent, "track.mp3")
-        val bytes = byteArrayOf(7, 7, 7, 7)
-        var targetDeleteAttempted = false
+    fun androidExclusiveOwnershipRequiresExactPackageProcessName() {
+        fun commandLine(processName: String): ByteArray = processName.toByteArray(Charsets.UTF_8) + byteArrayOf(0)
 
-        try {
-            assertTrue(parent.mkdirs())
-            target.writeBytes(bytes)
-
-            val published = createWrapper().publishForTesting(
-                source("track.mp3", bytes),
-                target,
-                "track.mp3",
-                exclusiveOwner = true,
-                renameStage = { staging, destination ->
-                    if (destination.exists()) false else staging.renameTo(destination)
-                },
-                deleteTarget = { targetFile ->
-                    targetDeleteAttempted = true
-                    targetFile.delete()
-                }
-            )
-
-            assertEquals(target.absolutePath, published.absolutePath)
-            assertContentEquals(bytes, target.readBytes(), "the existing published target must remain intact")
-            assertFalse(targetDeleteAttempted, "identical bytes must never cause the existing target to be deleted")
-            assertTrue(findParts(parent).isEmpty(), "only the failed writer's stage should be removed")
-        } finally {
-            parent.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun renameFailureReplacesDifferentTargetsOfEqualAndUnequalLength() {
-        listOf(byteArrayOf(1, 2, 3, 4), byteArrayOf(1, 2)).forEachIndexed { index, oldBytes ->
-            val parent = tempRoot("cryptor-stage-rename-different-$index")
-            val target = File(parent, "track.mp3")
-            val bytes = byteArrayOf(7, 8, 9, 10)
-            var destinationWasDeleted = false
-
-            try {
-                assertTrue(parent.mkdirs())
-                target.writeBytes(oldBytes)
-
-                val published = createWrapper().publishForTesting(
-                    source("track.mp3", bytes),
-                    target,
-                    "track.mp3",
-                    exclusiveOwner = false,
-                    renameStage = { staging, destination ->
-                        if (destination.exists()) false else staging.renameTo(destination)
-                    },
-                    deleteTarget = { targetFile ->
-                        destinationWasDeleted = targetFile.delete()
-                        destinationWasDeleted
-                    }
-                )
-
-                assertEquals(target.absolutePath, published.absolutePath)
-                assertTrue(destinationWasDeleted, "different existing bytes should trigger target replacement")
-                assertContentEquals(bytes, target.readBytes(), "new source bytes must replace stale bytes")
-                assertTrue(findParts(parent).isEmpty())
-            } finally {
-                parent.deleteRecursively()
-            }
-        }
-    }
-
-    @Test
-    fun undeletableDifferentTargetFallsBackToUniqueSiblingWithExtension() {
-        val parent = tempRoot("cryptor-stage-rename-fallback")
-        val target = File(parent, "track.mp3")
-        val oldBytes = byteArrayOf(1, 2, 3)
-        val newBytes = byteArrayOf(8, 9, 10, 11)
-
-        try {
-            assertTrue(parent.mkdirs())
-            target.writeBytes(oldBytes)
-            val published = createWrapper().publishForTesting(
-                source("track.mp3", newBytes),
-                target,
-                "track.mp3",
-                exclusiveOwner = false,
-                renameStage = { staging, destination ->
-                    if (destination.exists()) false else staging.renameTo(destination)
-                },
-                deleteTarget = { false }
-            )
-
-            assertFalse(published.absolutePath == target.absolutePath)
-            assertTrue(published.name.startsWith("track."))
-            assertTrue(published.name.endsWith(".mp3"), "fallback name must retain the backend extension")
-            assertContentEquals(oldBytes, target.readBytes(), "an undeletable target must remain untouched")
-            assertContentEquals(newBytes, published.readBytes(), "new bytes must be served from the unique sibling")
-            assertTrue(findParts(parent).isEmpty())
-        } finally {
-            parent.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun androidExclusiveOwnershipDependsOnReadableMainProcessCmdline() {
-        fun commandLine(processName: String): ByteArray =
-            processName.toByteArray(Charsets.UTF_8) + byteArrayOf(0)
-
-        assertTrue(
-            CryptorAudioWrapper.isExclusiveCacheOwner(Application.ApplicationType.Android) {
-                commandLine("com.example.game")
-            }
-        )
+        assertTrue(CryptorAudioWrapper.isAndroidMainProcess(commandLine("com.example.game"), "com.example.game"))
+        assertFalse(CryptorAudioWrapper.isAndroidMainProcess(commandLine("com.example.game:remote"), "com.example.game"))
+        assertFalse(CryptorAudioWrapper.isAndroidMainProcess(commandLine("com.worker"), "com.example.game"))
+        assertFalse(CryptorAudioWrapper.isAndroidMainProcess(null, "com.example.game"), "unreadable cmdline must fail closed")
+        assertFalse(CryptorAudioWrapper.isAndroidMainProcess(commandLine("com.example.game"), null))
         assertFalse(
-            CryptorAudioWrapper.isExclusiveCacheOwner(Application.ApplicationType.Android) {
-                commandLine("com.example.game:remote")
-            }
+            CryptorAudioWrapper.isAndroidMainProcess(
+                commandLine("com.example.game"),
+                CryptorAudioWrapper.reflectPackageName(application(Application.ApplicationType.Android))
+            ),
+            "reflection failure to expose getPackageName must fail closed"
         )
-        assertFalse(
-            CryptorAudioWrapper.isExclusiveCacheOwner(Application.ApplicationType.Android) { null },
-            "unreadable cmdline must fail closed"
-        )
-        assertFalse(
-            CryptorAudioWrapper.isExclusiveCacheOwner(Application.ApplicationType.Android) {
-                throw IOException("proc unavailable")
-            }
-        )
-        assertTrue(CryptorAudioWrapper.isExclusiveCacheOwner(Application.ApplicationType.iOS) { null })
-        assertFalse(CryptorAudioWrapper.isExclusiveCacheOwner(Application.ApplicationType.Desktop) { commandLine("desktop") })
-        assertFalse(CryptorAudioWrapper.isExclusiveCacheOwner(null) { commandLine("unknown") })
+        assertTrue(CryptorAudioWrapper.isExclusiveCacheOwner(Application.ApplicationType.iOS))
+        assertFalse(CryptorAudioWrapper.isExclusiveCacheOwner(Application.ApplicationType.Desktop))
+        assertFalse(CryptorAudioWrapper.isExclusiveCacheOwner(null))
     }
 
     @Test
@@ -399,23 +441,12 @@ class CryptorStagingPolicyTest {
             assertTrue(otherKey.mkdirs())
             File(otherKey, "live-cache").writeText("keep")
 
-            val desktopExclusive = CryptorAudioWrapper.isExclusiveCacheOwner(
-                Application.ApplicationType.Desktop
-            ) { null }
-            CryptorAudioWrapper.cleanupOldKeyCacheDirectories(parent, "current", desktopExclusive)
+            CryptorAudioWrapper.cleanupOldKeyCacheDirectories(parent, "current", exclusiveOwner = false)
             assertTrue(otherKey.isDirectory, "desktop must not sweep another app's cache")
-
-            val unknownExclusive = CryptorAudioWrapper.isExclusiveCacheOwner(null) { null }
-            CryptorAudioWrapper.cleanupOldKeyCacheDirectories(parent, "current", unknownExclusive)
-            assertTrue(otherKey.isDirectory, "unknown platform must not sweep another key")
-
-            val mainProcessExclusive = CryptorAudioWrapper.isExclusiveCacheOwner(
-                Application.ApplicationType.Android
-            ) { "com.example.game\u0000".toByteArray(Charsets.UTF_8) }
-            CryptorAudioWrapper.cleanupOldKeyCacheDirectories(parent, "current", mainProcessExclusive)
+            CryptorAudioWrapper.cleanupOldKeyCacheDirectories(parent, "current", exclusiveOwner = true)
 
             assertTrue(current.isDirectory)
-            assertFalse(otherKey.exists(), "exclusive main app process may reclaim its old key cache")
+            assertFalse(otherKey.exists(), "exclusive owner may reclaim old key cache")
         } finally {
             parent.deleteRecursively()
         }
@@ -454,10 +485,7 @@ class CryptorStagingPolicyTest {
         }
 
     private fun createWrapper(): CryptorAudioWrapper = CryptorAudioWrapper(
-        Proxy.newProxyInstance(
-            Audio::class.java.classLoader,
-            arrayOf(Audio::class.java)
-        ) { _, _, _ -> null } as Audio
+        Proxy.newProxyInstance(Audio::class.java.classLoader, arrayOf(Audio::class.java)) { _, _, _ -> null } as Audio
     )
 
     private fun filesProxy(root: File): Files = Proxy.newProxyInstance(
@@ -478,6 +506,25 @@ class CryptorStagingPolicyTest {
 
     private fun <T> proxyOf(type: Class<T>): T =
         Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, _, _ -> null } as T
+
+    private fun expectedFinal(parent: File, path: String, bytes: ByteArray): File = File(
+        parent,
+        CryptorAudioWrapper.buildContentAddressedCacheFileName(
+            path,
+            MessageDigest.getInstance("SHA-256").digest(bytes)
+        )
+    )
+
+    private fun contentVersion(parent: File, path: String, version: String): File {
+        val base = CryptorAudioWrapper.buildCacheFileName(path)
+        val extensionStart = base.lastIndexOf('.').takeIf { it > 0 }
+        val name = if (extensionStart == null) {
+            "${base}_$version"
+        } else {
+            "${base.substring(0, extensionStart)}_$version${base.substring(extensionStart)}"
+        }
+        return File(parent, name)
+    }
 
     private fun findParts(root: File): List<File> = root.listFiles().orEmpty().flatMap { file ->
         when {

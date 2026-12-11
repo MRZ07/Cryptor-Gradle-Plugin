@@ -5,17 +5,14 @@ import com.badlogic.gdx.audio.Music
 import com.badlogic.gdx.audio.Sound
 import com.badlogic.gdx.files.FileHandle
 import com.badlogic.gdx.utils.GdxRuntimeException
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.util.Locale
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Wraps [Audio] so that [newSound] and [newMusic] work correctly when the
@@ -25,53 +22,41 @@ import java.util.concurrent.ConcurrentHashMap
  * Non-encrypted audio files (CryptorFilesWrapper returns raw bytes when hasMagic=false)
  * are written to disk and played normally — no functional difference.
  *
- * On iOS, decrypted audio is cached in LibGDX's writable local area because bundle
- * resources are read-only. Only the Android main process and an iOS app container are
- * treated as exclusive cache owners; desktop and Android secondary processes may share files.
+ * Decrypted audio is published under a path-and-content digest in LibGDX's writable local
+ * area. Only Android's package-matching main process and iOS app containers may reclaim
+ * fixed stages or obsolete cache versions; App-Group storage is unsupported.
  */
 class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
 
     /** Per-instance hooks keep filesystem failure tests isolated from other wrappers. */
     internal var exclusiveCacheOwnerOverrideForTesting: Boolean? = null
     internal var renameStageForTesting: ((File, File) -> Boolean)? = null
-    internal var deleteTargetForTesting: ((File) -> Boolean)? = null
 
     companion object {
-        /**
-         * Shared iOS cache owner and existing synchronization boundary. Cache-miss rechecks,
-         * writes, publication, and invalidation use this monitor to preserve same-process
-         * coordination without a second lock protocol; unrelated local materializations also
-         * serialize, which remains an accepted tradeoff.
-         */
-        private val materializedCache = ConcurrentHashMap<String, FileHandle>()
-        private val audioFileCache = ConcurrentHashMap<String, File>()
-        private val sweptKeyCacheRoots = ConcurrentHashMap<String, Boolean>()
+        private val fixedStageLock = Any()
+        private val sweptKeyCacheRoots = HashSet<String>()
+        private val sweptKeyCacheRootsLock = Any()
 
         /** Suffix for the reclaimable sandbox stage and unique desktop stages. */
         private const val PART_SUFFIX = ".part"
 
-        /** Parse Android's NUL-terminated /proc/self/cmdline; unreadable/invalid means non-exclusive. */
-        internal fun isAndroidMainProcess(readCommandLine: () -> ByteArray?): Boolean {
-            val commandLine = try {
-                readCommandLine()
-            } catch (_: IOException) {
-                return false
-            } catch (_: SecurityException) {
-                return false
-            } ?: return false
-            val terminator = commandLine.indexOf(0)
+        /** The Android process owns app-wide cache cleanup only when its name exactly matches the package. */
+        internal fun isAndroidMainProcess(commandLine: ByteArray?, packageName: String?): Boolean {
+            if (packageName.isNullOrBlank()) return false
+            val bytes = commandLine ?: return false
+            val terminator = bytes.indexOf(0)
             if (terminator <= 0) return false
-            return !String(commandLine, 0, terminator, Charsets.UTF_8).contains(':')
+            return String(bytes, 0, terminator, Charsets.UTF_8) == packageName
         }
 
         private fun readAndroidProcessCommandLine(): ByteArray? = try {
-            BufferedInputStream(FileInputStream("/proc/self/cmdline")).use { input ->
-                val commandLine = ByteArrayOutputStream()
+            FileInputStream("/proc/self/cmdline").use { input ->
+                val commandLine = ArrayList<Byte>()
                 while (true) {
                     val next = input.read()
                     if (next < 0) return@use null
-                    commandLine.write(next)
-                    if (next == 0) return@use commandLine.toByteArray()
+                    commandLine.add(next.toByte())
+                    if (next == 0) return@use ByteArray(commandLine.size) { commandLine[it] }
                 }
                 @Suppress("UNREACHABLE_CODE")
                 null
@@ -82,30 +67,23 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
             null
         }
 
-        /** True only where this app instance exclusively owns the selected cache root. */
-        internal fun isExclusiveCacheOwner(
-            appType: Application.ApplicationType?,
-            readCommandLine: () -> ByteArray? = ::readAndroidProcessCommandLine
-        ): Boolean = when (appType) {
-            // Consumer apps target minSdk 24 and currently declare no android:process; still fail closed for pkg:remote.
-            Application.ApplicationType.Android -> isAndroidMainProcess(readCommandLine)
-            Application.ApplicationType.iOS -> true // App extensions have separate containers; App-Group storage is unsupported.
+        internal fun reflectPackageName(app: Application?): String? = try {
+            app?.javaClass?.getMethod("getPackageName")?.invoke(app) as? String
+        } catch (_: Exception) {
+            null
+        }
+
+        /** Only Android's package-matching process and iOS app containers may perform destructive cleanup. */
+        internal fun isExclusiveCacheOwner(appType: Application.ApplicationType?): Boolean = when (appType) {
+            Application.ApplicationType.Android -> isAndroidMainProcess(
+                readAndroidProcessCommandLine(),
+                reflectPackageName(Gdx.app)
+            )
+            Application.ApplicationType.iOS -> true // App-Group storage is unsupported.
             else -> false
         }
 
         private fun normalizePath(path: String): String = path.replace('\\', '/')
-
-        private fun materializedCacheKey(kind: String, path: String): String =
-            "$kind:${normalizePath(path)}"
-
-        private fun cachedMaterialization(cacheKey: String, expectedLength: Long?): FileHandle? {
-            val cached = materializedCache[cacheKey] ?: return null
-            if (!cached.exists()) return null
-            val length = cached.length()
-            return cached.takeIf {
-                if (expectedLength == null) length > 0L else length == expectedLength
-            }
-        }
 
         /** A non-exclusive early load cannot consume the later process-owned sweep. */
         internal fun cleanupOldKeyCacheDirectories(
@@ -114,10 +92,12 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
             exclusiveOwner: Boolean
         ) {
             if (!exclusiveOwner || !parent.isDirectory) return
-            if (sweptKeyCacheRoots.putIfAbsent(parent.absoluteFile.path, true) != null) return
-            parent.listFiles()?.forEach { sibling ->
-                if (sibling.isDirectory && sibling.name != currentKeyHash) {
-                    sibling.deleteRecursively()
+            synchronized(sweptKeyCacheRootsLock) {
+                if (!sweptKeyCacheRoots.add(parent.absoluteFile.path)) return
+                parent.listFiles()?.forEach { sibling ->
+                    if (sibling.isDirectory && sibling.name != currentKeyHash) {
+                        sibling.deleteRecursively()
+                    }
                 }
             }
         }
@@ -157,6 +137,16 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
                 ?.let { ".${it.lowercase(Locale.ROOT)}" }
                 ?: ""
             return "cryptor_${digest}${ext}"
+        }
+
+        internal fun buildContentAddressedCacheFileName(path: String, contentDigest: ByteArray): String {
+            require(contentDigest.size == 32) { "Expected a SHA-256 content digest, got ${contentDigest.size} bytes" }
+            val pathName = buildCacheFileName(path)
+            val extensionStart = pathName.lastIndexOf('.').takeIf { it > 0 }
+            val base = if (extensionStart == null) pathName else pathName.substring(0, extensionStart)
+            val extension = if (extensionStart == null) "" else pathName.substring(extensionStart)
+            val content = contentDigest.take(8).joinToString("") { "%02x".format(it) }
+            return "${base}_$content$extension"
         }
 
         /** libGDX 1.14.0 DefaultAndroidFiles uses getFilesDir(), matching the old cache/../files root. */
@@ -203,24 +193,128 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
         ): FileHandle {
             val exclusiveOwner = isExclusiveCacheOwner(appType)
             val normalizedPath = normalizePath(path)
-            val cacheKey = materializedCacheKey(kind, normalizedPath)
-            synchronized(materializedCache) {
-                val cached = cachedMaterialization(cacheKey, bytes.size.toLong())
-                if (cached != null) {
-                    return cached
+            val baseFile = localCacheFile(kind, normalizedPath, exclusiveOwner).file()
+            val published = publishBytes(baseFile, normalizedPath, bytes, exclusiveOwner)
+            return Gdx.files.absolute(published.absolutePath)
+        }
+
+        private fun publishBytes(
+            baseTarget: File,
+            path: String,
+            bytes: ByteArray,
+            exclusiveOwner: Boolean
+        ): File = publishContent(
+            baseTarget,
+            path,
+            exclusiveOwner,
+            { staging, destination -> staging.renameTo(destination) }
+        ) { output ->
+            output.write(bytes)
+            bytes.size.toLong()
+        }
+
+        private fun publishContent(
+            baseTarget: File,
+            path: String,
+            exclusiveOwner: Boolean,
+            renameStage: (File, File) -> Boolean,
+            writeContent: (OutputStream) -> Long
+        ): File = if (exclusiveOwner) {
+            synchronized(fixedStageLock) {
+                publishContentLocked(baseTarget, path, exclusiveOwner, renameStage, writeContent)
+            }
+        } else {
+            publishContentLocked(baseTarget, path, exclusiveOwner, renameStage, writeContent)
+        }
+
+        private fun publishContentLocked(
+            baseTarget: File,
+            path: String,
+            exclusiveOwner: Boolean,
+            renameStage: (File, File) -> Boolean,
+            writeContent: (OutputStream) -> Long
+        ): File {
+            var partial: File? = null
+            try {
+                val parent = baseTarget.absoluteFile.parentFile
+                    ?: throw IOException("Could not resolve cache parent for $path at ${baseTarget.absolutePath}")
+                val staging = if (exclusiveOwner) {
+                    File(parent, baseTarget.name + PART_SUFFIX)
+                } else {
+                    File.createTempFile(baseTarget.name + ".", PART_SUFFIX, parent)
+                }
+                partial = staging
+                val digest = MessageDigest.getInstance("SHA-256")
+                val size = FileOutputStream(staging).use { output ->
+                    val digestOutput = DigestOutputStream(output, digest)
+                    val copied = writeContent(digestOutput)
+                    digestOutput.flush()
+                    output.fd.sync()
+                    copied
+                }
+                if (size == 0L) throw GdxRuntimeException("Decrypted audio file is empty: $path")
+                if (staging.length() != size) {
+                    throw IOException("Audio size mismatch for $path (expected $size, got ${staging.length()})")
                 }
 
-                val localFile = localCacheFile(kind, normalizedPath, exclusiveOwner)
-                localFile.writeBytes(bytes, false)
-                if (localFile.length() != bytes.size.toLong()) {
-                    localFile.delete()
-                    throw GdxRuntimeException(
-                        "Decrypted cache size mismatch for $normalizedPath " +
-                            "(expected ${bytes.size}, got ${localFile.length()})"
+                val finalTarget = File(
+                    parent,
+                    buildContentAddressedCacheFileName(path, digest.digest())
+                )
+                if (finalTarget.exists()) {
+                    if (finalTarget.isFile && finalTarget.length() == size) {
+                        cleanupOlderContentVersions(baseTarget, finalTarget, exclusiveOwner)
+                        return finalTarget
+                    }
+                    throw IOException(
+                        "Content-addressed audio final conflicts for $path: target=${finalTarget.absolutePath} " +
+                            "(exists=true, size=${finalTarget.length()}), stage=${staging.absolutePath} (size=$size)"
                     )
                 }
-                materializedCache[cacheKey] = localFile
-                return localFile
+
+                if (renameStage(staging, finalTarget)) {
+                    if (finalTarget.isFile && finalTarget.length() == size) {
+                        cleanupOlderContentVersions(baseTarget, finalTarget, exclusiveOwner)
+                        return finalTarget
+                    }
+                } else if (finalTarget.isFile && finalTarget.length() == size) {
+                    cleanupOlderContentVersions(baseTarget, finalTarget, exclusiveOwner)
+                    return finalTarget
+                }
+
+                throw IOException(
+                    "Could not publish decrypted audio for $path: stage=${staging.absolutePath} " +
+                        "(exists=${staging.exists()}, size=${if (staging.exists()) staging.length() else "missing"}), " +
+                        "target=${finalTarget.absolutePath} " +
+                        "(exists=${finalTarget.exists()}, size=${if (finalTarget.exists()) finalTarget.length() else "missing"}; " +
+                        "expected $size bytes)"
+                )
+            } catch (failure: IOException) {
+                throw GdxRuntimeException("Could not materialize decrypted audio for $path", failure)
+            } finally {
+                partial?.let { if (it.exists()) it.delete() }
+            }
+        }
+
+        private fun cleanupOlderContentVersions(baseTarget: File, finalTarget: File, exclusiveOwner: Boolean) {
+            if (!exclusiveOwner) return
+            if (baseTarget != finalTarget && baseTarget.isFile) baseTarget.delete()
+            val baseName = baseTarget.name
+            val extensionStart = baseName.lastIndexOf('.').takeIf { it > 0 }
+            val base = if (extensionStart == null) baseName else baseName.substring(0, extensionStart)
+            val extension = if (extensionStart == null) "" else baseName.substring(extensionStart)
+            val prefix = "${base}_"
+            finalTarget.parentFile.listFiles()?.forEach { sibling ->
+                if (sibling != finalTarget && sibling.isFile && sibling.name.startsWith(prefix) &&
+                    sibling.name.endsWith(extension)
+                ) {
+                    val version = sibling.name.removePrefix(prefix).let {
+                        if (extension.isEmpty()) it else it.removeSuffix(extension)
+                    }
+                    if (version.length == 16 && version.all { it in '0'..'9' || it in 'a'..'f' }) {
+                        sibling.delete()
+                    }
+                }
             }
         }
 
@@ -239,32 +333,18 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
     ): FileHandle {
         val path   = fileHandle.path()
         if (appType == Application.ApplicationType.iOS) {
-            val cacheKey = materializedCacheKey("audio", path)
-            val cached = cachedMaterialization(cacheKey, null)
-            if (cached != null) {
-                return Gdx.files.absolute(cached.file().absolutePath)
-            }
-
             val localFile = materializeAudio("audio", path, fileHandle, exclusiveOwner)
             return Gdx.files.absolute(localFile.file().absolutePath)
         }
 
-        synchronized(audioFileCache) {
-            val cached = audioFileCache[path]
-            if (cached != null && cached.exists() && cached.length() > 0L) {
-                return Gdx.files.absolute(cached.absolutePath)
-            }
-
-            val file = publish(
-                fileHandle,
-                File(resolveAudioDir(appType, exclusiveOwner), buildCacheFileName(path)),
-                path,
-                exclusiveOwner
-            )
-            audioFileCache[path] = file
-            CryptorDiagnostics.log("audio materialized: $path (${file.length()} bytes) -> ${file.absolutePath}")
-            return Gdx.files.absolute(file.absolutePath)
-        }
+        val file = publish(
+            fileHandle,
+            File(resolveAudioDir(appType, exclusiveOwner), buildCacheFileName(path)),
+            path,
+            exclusiveOwner
+        )
+        CryptorDiagnostics.log("audio materialized: $path (${file.length()} bytes) -> ${file.absolutePath}")
+        return Gdx.files.absolute(file.absolutePath)
     }
 
     /** Materialize audio directly from its source stream in the writable LibGDX local area. */
@@ -275,188 +355,47 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
         exclusiveOwner: Boolean
     ): FileHandle {
         val normalizedPath = normalizePath(path)
-        val cacheKey = materializedCacheKey(kind, normalizedPath)
-        synchronized(materializedCache) {
-            val cached = cachedMaterialization(cacheKey, null)
-            if (cached != null) {
-                return cached
-            }
-
-            val localFile = localCacheFile(kind, normalizedPath, exclusiveOwner)
-            val published = publish(source, localFile.file(), path, exclusiveOwner)
-            val publishedHandle = if (published == localFile.file()) localFile
-                else Gdx.files.absolute(published.absolutePath)
-            materializedCache[cacheKey] = publishedHandle
-            return publishedHandle
-        }
+        val localFile = localCacheFile(kind, normalizedPath, exclusiveOwner)
+        val published = publish(source, localFile.file(), path, exclusiveOwner)
+        return Gdx.files.absolute(published.absolutePath)
     }
 
-    /** Streams decrypted bytes to a stage, then safely resolves rename conflicts. */
+    /** Streams decrypted bytes to a stage and publishes to their content-addressed final. */
     private fun publish(
         source: FileHandle,
         target: File,
         path: String,
         exclusiveOwner: Boolean
-    ): File = publish(
-        source,
-        target,
-        path,
-        exclusiveOwner,
-        renameStageForTesting ?: { staging, destination -> staging.renameTo(destination) },
-        deleteTargetForTesting ?: { targetFile -> targetFile.delete() }
-    )
+    ): File = publish(source, target, path, exclusiveOwner, renameStageForTesting ?: { staging, destination ->
+        staging.renameTo(destination)
+    })
 
-    /** Test seam injects ownership and filesystem operations without process-global state. */
+    /** Test seam injects the rename result without exposing any shared-final deletion operation. */
     internal fun publishForTesting(
         source: FileHandle,
         target: File,
         path: String,
         exclusiveOwner: Boolean,
-        renameStage: (File, File) -> Boolean = { staging, destination -> staging.renameTo(destination) },
-        deleteTarget: (File) -> Boolean = { targetFile -> targetFile.delete() }
-    ): File = publish(source, target, path, exclusiveOwner, renameStage, deleteTarget)
+        renameStage: (File, File) -> Boolean = { staging, destination -> staging.renameTo(destination) }
+    ): File = publish(source, target, path, exclusiveOwner, renameStage)
 
     private fun publish(
         source: FileHandle,
         target: File,
         path: String,
         exclusiveOwner: Boolean,
-        renameStage: (File, File) -> Boolean,
-        deleteTarget: (File) -> Boolean
-    ): File {
-        var partial: File? = null
-        try {
-            val targetParent = target.absoluteFile.parentFile
-                ?: throw IOException("Could not resolve parent directory for decrypted audio target ${target.absolutePath}")
-            val staging = if (exclusiveOwner) {
-                File(targetParent, target.name + PART_SUFFIX)
-            } else {
-                File.createTempFile(target.name + ".", PART_SUFFIX, targetParent)
-            }
-            partial = staging
-            val size = FileOutputStream(staging).use { output ->
-                val copied = copyAudioTo(source, output)
-                output.flush()
-                output.fd.sync()
-                copied
-            }
-            if (size == 0L) {
-                throw GdxRuntimeException("Decrypted audio file is empty: $path")
-            }
-            if (staging.length() != size) {
-                throw GdxRuntimeException(
-                    "Audio size mismatch for $path (expected $size, got ${staging.length()})"
-                )
-            }
-
-            if (!renameStage(staging, target)) {
-                val targetMatches = if (target.isFile) filesHaveSameBytes(staging, target) else false
-                if (targetMatches == true) return target
-
-                if (targetMatches == false && target.isFile) {
-                    // Recheck the pathname immediately before unlinking in case another writer won meanwhile.
-                    val targetComparison = filesHaveSameBytes(staging, target)
-                    if (targetComparison == true) return target
-                    if (targetComparison == false && target.isFile) {
-                        deleteTarget(target)
-                        if (renameStage(staging, target)) return target
-                    }
-                }
-
-                val alternateTarget = uniquePublishedSibling(target)
-                if (renameStage(staging, alternateTarget)) return alternateTarget
-
-                throw IOException(
-                    "Could not publish decrypted audio for $path: stage=${staging.absolutePath} " +
-                        "(${staging.length()} bytes), target=${target.absolutePath} " +
-                        "(exists=${target.exists()}, size=${if (target.exists()) target.length() else "missing"}; " +
-                        "expected $size bytes), alternate=${alternateTarget.absolutePath}"
-                )
-            }
-            return target
-        } catch (failure: IOException) {
-            throw GdxRuntimeException("Could not materialize decrypted audio for $path", failure)
-        } finally {
-            partial?.let { if (it.exists()) it.delete() }
-        }
-    }
-
-    private fun filesHaveSameBytes(first: File, second: File): Boolean? {
-        if (!second.isFile || first.length() != second.length()) return false
-        return try {
-            FileInputStream(first).use { firstFile ->
-                FileInputStream(second).use secondStream@ { secondFile ->
-                    val firstInput = BufferedInputStream(firstFile)
-                    val secondInput = BufferedInputStream(secondFile)
-                    val firstBuffer = ByteArray(32 * 1024)
-                    val secondBuffer = ByteArray(32 * 1024)
-                    while (true) {
-                        val firstCount = readChunk(firstInput, firstBuffer)
-                        val secondCount = readChunk(secondInput, secondBuffer)
-                        if (firstCount != secondCount) return@secondStream false
-                        if (firstCount < 0) return@secondStream true
-                        for (index in 0 until firstCount) {
-                            if (firstBuffer[index] != secondBuffer[index]) return@secondStream false
-                        }
-                    }
-                    @Suppress("UNREACHABLE_CODE")
-                    false
-                }
-            }
-        } catch (_: IOException) {
-            null
-        }
-    }
-
-    private fun readChunk(input: BufferedInputStream, buffer: ByteArray): Int {
-        var count = 0
-        while (count < buffer.size) {
-            val read = input.read(buffer, count, buffer.size - count)
-            if (read < 0) break
-            if (read > 0) count += read
-        }
-        return if (count == 0) -1 else count
-    }
-
-    private fun uniquePublishedSibling(target: File): File {
-        val name = target.name
-        val extensionStart = name.lastIndexOf('.').takeIf { it > 0 }
-        val base = if (extensionStart == null) name else name.substring(0, extensionStart)
-        val extension = if (extensionStart == null) "" else name.substring(extensionStart)
-        var candidate: File
-        do {
-            candidate = File(target.absoluteFile.parentFile, "$base.${UUID.randomUUID()}$extension")
-        } while (candidate.exists())
-        return candidate
-    }
+        renameStage: (File, File) -> Boolean
+    ): File = publishContent(
+        target,
+        path,
+        exclusiveOwner,
+        renameStage
+    ) { output -> copyAudioTo(source, output) }
 
     private fun copyAudioTo(source: FileHandle, output: OutputStream): Long {
         val wrapped = source as? CryptorFilesWrapper.CryptorFileHandle
         if (wrapped != null) return wrapped.writeAudioTo(output)
         return source.read().use { input -> input.copyTo(output) }
-    }
-
-    /** Drops a materialized copy the backend rejected so the next call rebuilds it. */
-    private fun invalidate(
-        path: String,
-        appType: Application.ApplicationType?,
-        exclusiveOwner: Boolean
-    ): Boolean {
-        if (appType == Application.ApplicationType.iOS) {
-            val cacheKey = materializedCacheKey("audio", path)
-            synchronized(materializedCache) {
-                val cached = materializedCache.remove(cacheKey)
-                val deleted = if (exclusiveOwner) cached?.delete() ?: false else false
-                CryptorDiagnostics.log("audio copy invalidated: $path (deleted=$deleted)")
-            }
-            return true
-        }
-        synchronized(audioFileCache) {
-            val cached = audioFileCache.remove(path) ?: return false
-            val deleted = if (exclusiveOwner) cached.delete() else false
-            CryptorDiagnostics.log("audio copy invalidated: $path (deleted=$deleted)")
-            return true
-        }
     }
 
     private fun <T> createGuarded(fileHandle: FileHandle, create: (FileHandle) -> T): T {
@@ -467,9 +406,7 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
         return try {
             create(handle)
         } catch (failure: RuntimeException) {
-            // A copy can be rejected after a storage-pressure eviction or a failed publish. Rebuild
-            // it once from the still-readable source before the caller's own fallback takes over.
-            if (!invalidate(fileHandle.path(), appType, exclusiveOwner)) throw failure
+            // Re-read and republish once; a content-addressed hit can only reuse the same bytes.
             try {
                 create(toAbsoluteTempHandle(fileHandle, appType, exclusiveOwner))
             } catch (retry: RuntimeException) {

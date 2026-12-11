@@ -71,16 +71,20 @@ class CryptorFilesWrapperTest {
                     AesFileEncryptor.deriveMagic(masterKey)
                         .joinToString("") { "%02x".format(it) }
                 )
-                published += File(cache, CryptorAudioWrapper.buildCacheFileName(path))
+                published += File(
+                    cache,
+                    CryptorAudioWrapper.buildContentAddressedCacheFileName(
+                        path,
+                        MessageDigest.getInstance("SHA-256").digest(expected.getValue(path))
+                    )
+                )
             }
 
             sources.values.forEach { assertEquals(0, it.readBytesCalls) }
             published.forEach { file ->
                 assertTrue(file.isFile, "audio cache file was not published: $file")
                 assertTrue(
-                    file.parentFile.listFiles().orEmpty().none {
-                        it.name.startsWith(file.name + ".") && it.name.endsWith(".part")
-                    },
+                    file.parentFile.listFiles().orEmpty().none { it.name.endsWith(".part") },
                     "audio staging file was not cleaned: $file"
                 )
             }
@@ -188,9 +192,7 @@ class CryptorFilesWrapperTest {
                 val target = File(cache, CryptorAudioWrapper.buildCacheFileName(path))
                 assertTrue(!target.exists(), "corrupt audio must not be published: $target")
                 assertTrue(
-                    cache.listFiles().orEmpty().none {
-                        it.name.startsWith(target.name + ".") && it.name.endsWith(".part")
-                    },
+                    cache.listFiles().orEmpty().none { it.name.endsWith(".part") },
                     "corrupt audio staging file was not cleaned: $target"
                 )
             }
