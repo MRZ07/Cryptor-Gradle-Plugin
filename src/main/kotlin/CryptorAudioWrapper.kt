@@ -216,8 +216,19 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
         target: File,
         path: String,
         appType: Application.ApplicationType?
+    ): File = publish(source, target, path, appType) { staging, destination ->
+        staging.renameTo(destination)
+    }
+
+    private fun publish(
+        source: FileHandle,
+        target: File,
+        path: String,
+        appType: Application.ApplicationType?,
+        renameStage: (File, File) -> Boolean
     ): File {
         var partial: File? = null
+        var renameFailure: IOException? = null
         try {
             val targetParent = target.absoluteFile.parentFile
                 ?: throw IOException("Could not resolve parent directory for decrypted audio target ${target.absolutePath}")
@@ -241,16 +252,21 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
                     "Audio size mismatch for $path (expected $size, got ${staging.length()})"
                 )
             }
-            if (!staging.renameTo(target)) {
-                if (target.exists()) target.delete()
-                if (!staging.renameTo(target)) {
-                    throw GdxRuntimeException(
-                        "Could not publish decrypted audio for $path -> ${target.absolutePath}"
-                    )
-                }
+            if (!renameStage(staging, target)) {
+                if (target.isFile && target.length() == size) return target
+
+                val targetSize = if (target.exists()) target.length() else null
+                val failure = IOException(
+                    "Could not publish decrypted audio for $path: stage=${staging.absolutePath} " +
+                        "(${staging.length()} bytes), target=${target.absolutePath} " +
+                        "(exists=${target.exists()}, size=${targetSize ?: "missing"}; expected $size bytes)"
+                )
+                renameFailure = failure
+                throw failure
             }
             return target
         } catch (failure: IOException) {
+            if (failure === renameFailure) throw failure
             throw GdxRuntimeException("Could not materialize decrypted audio for $path", failure)
         } finally {
             partial?.let { if (it.exists()) it.delete() }
@@ -265,8 +281,9 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
         source: FileHandle,
         target: File,
         path: String,
-        appType: Application.ApplicationType?
-    ): File = publish(source, target, path, appType)
+        appType: Application.ApplicationType?,
+        renameStage: (File, File) -> Boolean = { staging, destination -> staging.renameTo(destination) }
+    ): File = publish(source, target, path, appType, renameStage)
 
     private fun copyAudioTo(source: FileHandle, output: OutputStream): Long {
         val wrapped = source as? CryptorFilesWrapper.CryptorFileHandle

@@ -116,6 +116,66 @@ class CryptorStagingPolicyTest {
         }
     }
 
+    @Test
+    fun renameFailureUsesExistingTargetOfExpectedLengthWithoutDeletingIt() {
+        val parent = tempRoot("cryptor-stage-rename-existing")
+        val target = File(parent, "track.mp3")
+        val bytes = byteArrayOf(7, 7, 7, 7)
+
+        try {
+            assertTrue(parent.mkdirs())
+            target.writeBytes(bytes)
+
+            val published = createWrapper().publishForTesting(
+                source("track.mp3", bytes),
+                target,
+                "track.mp3",
+                Application.ApplicationType.Android
+            ) { _, _ -> false }
+
+            assertEquals(target.absolutePath, published.absolutePath)
+            assertContentEquals(bytes, target.readBytes(), "the existing published target must remain intact")
+            assertTrue(findParts(parent).isEmpty(), "only the failed writer's stage should be removed")
+        } finally {
+            parent.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun renameFailureWithoutAValidTargetThrowsAndPreservesTargetState() {
+        val initialTargets: List<ByteArray?> = listOf(null, byteArrayOf(1, 2))
+        initialTargets.forEachIndexed { index, initialTarget ->
+            val parent = tempRoot("cryptor-stage-rename-invalid-$index")
+            val target = File(parent, "track.mp3")
+            val bytes = byteArrayOf(7, 7, 7, 7)
+
+            try {
+                assertTrue(parent.mkdirs())
+                initialTarget?.let { target.writeBytes(it) }
+
+                val failure = assertFailsWith<IOException> {
+                    createWrapper().publishForTesting(
+                        source("track.mp3", bytes),
+                        target,
+                        "track.mp3",
+                        Application.ApplicationType.Android
+                    ) { _, _ -> false }
+                }
+
+                assertTrue(failure.message.orEmpty().contains(target.absolutePath))
+                assertTrue(failure.message.orEmpty().contains("expected ${bytes.size} bytes"))
+                if (initialTarget == null) {
+                    assertFalse(target.exists(), "a missing target must remain missing")
+                } else {
+                    assertContentEquals(initialTarget, target.readBytes(), "invalid target contents must not be deleted")
+                }
+                assertTrue(findParts(parent).isEmpty(), "rename failure must clean the writer's stage")
+            } finally {
+                parent.deleteRecursively()
+            }
+        }
+    }
+
     private fun source(path: String, bytes: ByteArray, onRead: () -> Unit = {}): FileHandle =
         object : FileHandle(path, Files.FileType.Internal) {
             override fun read(): InputStream {
