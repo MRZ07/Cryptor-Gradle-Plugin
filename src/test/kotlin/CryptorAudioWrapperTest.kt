@@ -212,12 +212,13 @@ class CryptorAudioWrapperTest {
             CryptorAudioWrapper(audio).newMusic(FileHandle(track))
 
             assertEquals(2, attempts, "a rejected copy must be rebuilt and retried once")
-            assertEquals(publishedPaths[0], publishedPaths[1], "the retry must target the same published file")
+            assertNotEquals(publishedPaths[0], publishedPaths[1], "a decoder rejection must retry through recovery")
             val published = File(publishedPaths[1])
             assertTrue(published.isFile, "the retried copy must exist")
+            assertTrue(published.name.contains(".recovered."), "desktop retry must use the deterministic recovery file")
             assertContentEquals(plainBytes, published.readBytes())
-            assertFalse(
-                File(published.parentFile, published.name + ".part").exists(),
+            assertTrue(
+                published.parentFile.listFiles().orEmpty().none { it.name.endsWith(".part") },
                 "no partial file may be left behind"
             )
         } finally {

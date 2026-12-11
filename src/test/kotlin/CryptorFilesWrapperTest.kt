@@ -310,6 +310,43 @@ class CryptorFilesWrapperTest {
     }
 
     @Test
+    fun iosFileMaterializesAnEmptyEncryptedNonAudioAsset() {
+        val root = tempRoot("cryptor-ios-empty-asset")
+        val previousFiles = Gdx.files
+        val previousApp = Gdx.app
+        val path = "assets/empty-${System.nanoTime()}.bin"
+        val source = MemoryInternalFileHandle(
+            path,
+            AesFileEncryptor.encrypt(byteArrayOf(), ByteArray(16), path),
+            File(root, "bundle/$path")
+        )
+        val files = proxy<Files>(Files::class.java) { method, args ->
+            when (method.name) {
+                "internal" -> source
+                "local" -> FileHandle(File(root, args!![0] as String))
+                "absolute" -> FileHandle(File(args!![0] as String))
+                else -> throw UnsupportedOperationException("Unexpected Files call: ${method.name}")
+            }
+        }
+
+        try {
+            assertTrue(root.mkdirs())
+            Gdx.files = files
+            Gdx.app = application(Application.ApplicationType.iOS)
+
+            val decryptedFile = CryptorFilesWrapper(files).internal(path).file()
+
+            assertTrue(decryptedFile.isFile)
+            assertEquals(0L, decryptedFile.length(), "empty encrypted assets remain valid non-audio files")
+            assertTrue(source.readCount > 0)
+        } finally {
+            Gdx.files = previousFiles
+            Gdx.app = previousApp
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun truncatedEncryptedAssetIsReportedInsteadOfDecrypted() {
         val root = tempRoot("cryptor-truncated")
         val previousApp = Gdx.app
