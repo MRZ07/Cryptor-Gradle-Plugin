@@ -23,7 +23,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * are written to disk and played normally — no functional difference.
  *
  * On iOS, decrypted audio is cached in LibGDX's writable local area because bundle
- * resources are read-only. Other platforms keep their existing temp-file behavior.
+ * resources are read-only. Android and iOS app cache roots are single-process; desktop
+ * staging remains safe when multiple app instances share the temp directory.
  */
 class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
 
@@ -38,8 +39,17 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
         private val audioFileCache = ConcurrentHashMap<String, File>()
         private val cleanupDone = AtomicBoolean(false)
 
-        /** Random per-write sibling avoids reusing another writer's stage; crashes may leave orphans. */
+        /** Suffix for the reclaimable sandbox stage and unique desktop stages. */
         private const val PART_SUFFIX = ".part"
+
+        /**
+         * Android consumer apps have minSdk 24 and declare no android:process; Android app
+         * storage and iOS local storage are therefore owned by one live process per app.
+         * Desktop temp storage is shared across app instances, so never assume exclusive ownership.
+         */
+        internal fun isSingleProcessSandboxedPlatform(
+            appType: Application.ApplicationType?
+        ): Boolean = appType == Application.ApplicationType.Android || appType == Application.ApplicationType.iOS
 
         private fun normalizePath(path: String): String = path.replace('\\', '/')
 
@@ -197,15 +207,25 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
     }
 
     /**
-     * Streams [source] to [target] through a sibling `.part` file and renames it into place.
-     *
-     * A backend that opens the file while it is still being written reports "Error loading audio
-     * file" with no further detail, so the published file is never observed half-written.
+     * Streams [source] to a sibling `.part` file and renames it into place. A backend never
+     * observes a partially written published file. Android/iOS can reuse the fixed name because
+     * their app cache is single-process; desktop uses a unique sibling for cross-instance safety.
      */
-    private fun publish(source: FileHandle, target: File, path: String): File {
+    private fun publish(
+        source: FileHandle,
+        target: File,
+        path: String,
+        appType: Application.ApplicationType?
+    ): File {
         var partial: File? = null
         try {
-            val staging = File.createTempFile(target.name + ".", PART_SUFFIX, target.parentFile)
+            val targetParent = target.absoluteFile.parentFile
+                ?: throw IOException("Could not resolve parent directory for decrypted audio target ${target.absolutePath}")
+            val staging = if (isSingleProcessSandboxedPlatform(appType)) {
+                File(targetParent, target.name + PART_SUFFIX)
+            } else {
+                File.createTempFile(target.name + ".", PART_SUFFIX, targetParent)
+            }
             partial = staging
             val size = FileOutputStream(staging).use { output ->
                 val copied = copyAudioTo(source, output)
@@ -236,6 +256,17 @@ class CryptorAudioWrapper(private val delegate: Audio) : Audio by delegate {
             partial?.let { if (it.exists()) it.delete() }
         }
     }
+
+    private fun publish(source: FileHandle, target: File, path: String): File =
+        publish(source, target, path, Gdx.app?.type)
+
+    /** Test seam injects platform behavior without changing process-global state. */
+    internal fun publishForTesting(
+        source: FileHandle,
+        target: File,
+        path: String,
+        appType: Application.ApplicationType?
+    ): File = publish(source, target, path, appType)
 
     private fun copyAudioTo(source: FileHandle, output: OutputStream): Long {
         val wrapped = source as? CryptorFilesWrapper.CryptorFileHandle
