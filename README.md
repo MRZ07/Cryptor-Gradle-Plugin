@@ -345,6 +345,12 @@ The plugin hooks into `AndroidComponentsExtension.onVariants` and runs an `encry
 > **iOS (RoboVM):** v1.9.26 supports asset encryption by generating an encrypted asset tree before RoboVM packages the app. Put `${cryptorAssetsDirectory}` in the app-assets `<directory>` in `ios/robovm.xml` and configure `cryptor { assetsDir = file('../assets'); encryptAssets = true }` in the iOS module. The plugin writes a build-local RoboVM config with that marker replaced by the encrypted output path and rebases other relative resource/framework/plist paths, then wires preparation before RoboVM build, archive, install, and launch tasks. The source config and assets are never modified.
 > **Runtime:** Keep the keyed `CryptorFilesWrapper` injected by `core` (set `injectFilesWrapper = false` and `encryptStrings = false` in the iOS module to avoid duplicate runtime classes). It decrypts internal reads and materializes decrypted files under LibGDX's writable local directory when a native loader needs a real path; audio uses the same local cache. Assets are plaintext while in memory or in this app-private cache, so this is encryption at rest, not secrecy from a determined client reverse engineer.
 
+### Audio cache limits
+
+- Cached audio files are named by asset path and content digest and are never replaced while another reader may use them. Older versions under the current key stay until the key changes; there is no global cache-size bound.
+- Destructive cleanup (reusing a fixed `.part` name, sweeping old-key caches) runs only in the Android main process and the iOS app container. It assumes the app does not share its Cryptor cache with another process; App Group storage is unsupported. Desktop never deletes files it does not own and leaves leftovers to the OS temp cleanup.
+- If a cached file and its one `.recovered` copy are both damaged, loading that asset fails until the cache entries are cleared with the app stopped.
+
 ## iOS Simulator smoke tests
 
 The opt-in smoke runner builds and installs the apps listed in a local, git-ignored app list on iOS 27.2, verifies the simulator binaries target the requested SDK, and checks encrypted bundle bytes plus freshly written decrypted sound caches; it checks music caches where the app starts music automatically. The plugin unit test exercises both sound and music delegates. An app that boots straight into a level declares its TMX fixture in the list and must log that map load at startup.
@@ -427,7 +433,8 @@ The task is a no-op when `enabled = false`. A local build that needs the default
 | `v1.9.29` | stable | Unifies Android/JVM asset validation, rejects truncated magic-prefixed assets, and hardens locale-safe keys and audio caching |
 | `v1.9.30` | stable | Serializes desktop audio cache invalidation with materialization to prevent deletion of a newly rematerialized file |
 | `v1.9.31` | stable | Streams audio decryption to a staged file instead of whole-file heap buffers (fixes OOM on large tracks); iOS cache ownership centralized |
-| `v1.9.32` | ✅ **latest** | Lifecycle injection no longer re-wraps `Gdx.files`/`Gdx.audio` on resume (keeps audio streaming on iOS/desktop); audio materialization I/O failures surface as `GdxRuntimeException` |
+| `v1.9.32` | stable | Lifecycle injection no longer re-wraps `Gdx.files`/`Gdx.audio` on resume (keeps audio streaming on iOS/desktop); audio materialization I/O failures surface as `GdxRuntimeException` |
+| `v1.9.33` | ✅ **latest** | Audio cache files are content-addressed (full SHA-256) and never deleted while shared; crash leftovers are bounded (fixed `.part` name and old-key cleanup only in the Android main process and the iOS app container; desktop never deletes unowned files); damaged cache files are repaired; packaged audio is memoized per process; the injector copies every nested class of injected types |
 
 ---
 
